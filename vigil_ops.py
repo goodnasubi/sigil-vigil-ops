@@ -193,7 +193,7 @@ def inspect_plan(sigil, source, current=None):
     matched_rb = next(
         (rb for rb in source["runbooks"]
          if rb.get("version") == proposal["runbook_version"]
-         and rb.get("digest") == proposal["runbook_digest"]),
+         and runbook_digest(rb) == proposal["runbook_digest"]),
         None,
     )
     if matched_rb is None:
@@ -329,6 +329,7 @@ def execute(args, sigil, journal, clock, real):
             return "destination_mismatch"
         grant = source["grant"]
 
+        permit_expiry = None
         if approval is not None:
             live = inspect_plan(sigil, source, clock())
             approved_plan = approval["plan"]
@@ -349,6 +350,9 @@ def execute(args, sigil, journal, clock, real):
                            principal="vigil-mock-executor", operator=approval["operator"],
                            authorization_mode="approval")
         else:
+            if plan["plan_id"] != plan_id:
+                journal.append(plan_id, "refusal", clock(), dict(status="plan_id_mismatch"))
+                return "plan_id_mismatch"
             permit = journal.latest_permit(plan["environment"], plan["target"])
             if permit is None:
                 journal.append(plan_id, "refusal", clock(), dict(status="approval_required"))
@@ -356,9 +360,11 @@ def execute(args, sigil, journal, clock, real):
             revocation = journal.permit_revocation(permit["permit_id"])
             used_budget = journal.permit_usage(permit["permit_id"])
             live = inspect_plan(sigil, source, clock())
-            if not live or live["plan_id"] != plan["plan_id"]:
-                return outcome(journal, plan_id, clock(), "conditions_changed",
-                               handoff=True, permit_id=permit["permit_id"])
+            if not live or live["plan_id"] != plan_id:
+                journal.append(plan_id, "refusal", clock(), dict(
+                    status="conditions_changed", handoff=True, permit_id=permit["permit_id"],
+                ))
+                return "conditions_changed"
             status = sigil.decision(
                 kind="authorize-auto", now=clock(), expiry=plan["expires_at_sec"],
                 permit_expiry=permit["expires_at_sec"],
@@ -383,9 +389,12 @@ def execute(args, sigil, journal, clock, real):
                         permit_id=permit["permit_id"], owner="system", reason=status,
                         plan_id=plan_id, requires_re_review=True,
                     ))
-                return outcome(journal, plan_id, clock(), status,
-                               handoff=True, permit_id=permit["permit_id"])
+                journal.append(plan_id, "refusal", clock(), dict(
+                    status=status, handoff=True, permit_id=permit["permit_id"],
+                ))
+                return status
             active_plan = plan
+            permit_expiry = permit["expires_at_sec"]
             request = dict(
                 request_id=fingerprint([permit["permit_id"], plan_id, plan]),
                 plan=plan, principal="vigil-mock-auto-executor",
@@ -419,7 +428,9 @@ def execute(args, sigil, journal, clock, real):
                            principal="vigil-orchestra-executor", deadline=clock() + 60)
         journal.append(plan_id, "intent", clock(), request)
         now = clock()
-        if now >= active_plan["expires_at_sec"] or os.path.lexists(args.stop_file):
+        if (now >= active_plan["expires_at_sec"]
+                or (permit_expiry is not None and now >= permit_expiry)
+                or os.path.lexists(args.stop_file)):
             revoke_on_unexpected(journal, request, plan_id, now, "dispatch_stopped")
             return outcome(journal, plan_id, now, "dispatch_stopped", handoff=True)
         if real:
