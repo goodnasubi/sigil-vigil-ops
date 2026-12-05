@@ -1,5 +1,9 @@
 // 第 1 段（提案 CLI 入口。ADR 0079 決定 8・9）の固定入力通し試験。
 // `run` は 0 か、最初に落ちた番号を返す。
+//   200xx: 版付き計画の JSON 出力
+//   201xx: 観測不足（insufficient_observation）の JSON 出力
+//   202xx: 競合（ambiguous_candidate）の JSON 出力
+//   203xx: 版不一致（version_mismatch）の JSON 出力
 
 module vigiltest.clitest
   targets server
@@ -7,33 +11,53 @@ module vigiltest.clitest
 
 use vigil.cli.propose_from_bytes;
 
-fn sample_input_json() -> Bytes
-  intent "固定入力 1 件の提案用 JSON"
+fn check_case(input: &Bytes, expected: &String, err_mismatch: Int, err_fail: Int) -> Int
+  intent "固定入力 JSON バイト列から期待どおりの提案 JSON が返ることを検証する"
   requires none
   ensures none
   effects none
 {
-  let s = "{\"event\":{\"event_id\":\"evt-001\",\"target\":\"svc-api\",\"occurred_at_sec\":1700000080,\"now_sec\":1700000100,\"max_obs_age_sec\":60,\"observations\":[{\"obs_id\":\"obs-cpu-001\",\"target\":\"svc-api\",\"kind\":\"metric\",\"key\":\"error_rate_high\",\"observed_at_sec\":1700000090,\"is_refutation\":false}]},\"candidates\":[{\"cause_class\":\"process_hang\",\"target\":\"svc-api\",\"supporting_obs_ids\":[\"obs-cpu-001\"],\"refuting_obs_ids\":[],\"missing_keys\":[]}],\"runbooks\":[{\"runbook_id\":\"rb-restart-api\",\"version\":\"v1\",\"digest\":\"sha256:abc123\",\"expected_digest\":\"sha256:abc123\",\"cause_class\":\"process_hang\",\"target_selector\":\"svc-api\",\"required_obs_keys\":[\"error_rate_high\"],\"excluded_obs_keys\":[],\"action\":\"container.restart\",\"ttl_sec\":300}]}";
-  return s.as_bytes();
-}
-
-pub fn run() -> Int
-  intent "固定入力 1 件を CLI の提案処理へ通し、版付き計画の JSON 出力を検証する"
-  requires none
-  ensures none
-  effects none
-{
-  let input = sample_input_json();
-  let expected = "{\"status\":\"planned\",\"plan_id\":\"evt-001:rb-restart-api@v1\",\"runbook_version\":\"v1\",\"runbook_digest\":\"sha256:abc123\",\"action\":\"container.restart\",\"expires_at_sec\":1700000400,\"evidence_count\":1}";
   match propose_from_bytes(&input) {
     Ok(out) => {
-      if out != expected {
-        return 20001;
+      if out != expected.clone() {
+        return err_mismatch;
       }
       return 0;
     }
     Err(_) => {
-      return 20099;
+      return err_fail;
     }
   }
+}
+
+pub fn run() -> Int
+  intent "固定入力 4 件（正常・観測不足・競合・版不一致）を CLI 提案処理へ通して検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let planned_in = "{\"event\":{\"event_id\":\"evt-001\",\"target\":\"svc-api\",\"occurred_at_sec\":1700000080,\"now_sec\":1700000100,\"max_obs_age_sec\":60,\"observations\":[{\"obs_id\":\"obs-cpu-001\",\"target\":\"svc-api\",\"kind\":\"metric\",\"key\":\"error_rate_high\",\"observed_at_sec\":1700000090,\"is_refutation\":false}]},\"candidates\":[{\"cause_class\":\"process_hang\",\"target\":\"svc-api\",\"supporting_obs_ids\":[\"obs-cpu-001\"],\"refuting_obs_ids\":[],\"missing_keys\":[]}],\"runbooks\":[{\"runbook_id\":\"rb-restart-api\",\"version\":\"v1\",\"digest\":\"sha256:abc123\",\"expected_digest\":\"sha256:abc123\",\"cause_class\":\"process_hang\",\"target_selector\":\"svc-api\",\"required_obs_keys\":[\"error_rate_high\"],\"excluded_obs_keys\":[],\"action\":\"container.restart\",\"ttl_sec\":300}]}".as_bytes();
+  let planned_exp = "{\"status\":\"planned\",\"plan_id\":\"evt-001:rb-restart-api@v1\",\"runbook_version\":\"v1\",\"runbook_digest\":\"sha256:abc123\",\"action\":\"container.restart\",\"expires_at_sec\":1700000400,\"evidence_count\":1}";
+  let r1 = check_case(&planned_in, &planned_exp, 20001, 20099);
+  if r1 != 0 {
+    return r1;
+  }
+
+  let insuf_in = "{\"event\":{\"event_id\":\"evt-002\",\"target\":\"svc-api\",\"occurred_at_sec\":1700000080,\"now_sec\":1700000100,\"max_obs_age_sec\":60,\"observations\":[]},\"candidates\":[{\"cause_class\":\"process_hang\",\"target\":\"svc-api\",\"supporting_obs_ids\":[],\"refuting_obs_ids\":[],\"missing_keys\":[]}],\"runbooks\":[{\"runbook_id\":\"rb-restart-api\",\"version\":\"v1\",\"digest\":\"sha256:abc123\",\"expected_digest\":\"sha256:abc123\",\"cause_class\":\"process_hang\",\"target_selector\":\"svc-api\",\"required_obs_keys\":[\"error_rate_high\"],\"excluded_obs_keys\":[],\"action\":\"container.restart\",\"ttl_sec\":300}]}".as_bytes();
+  let insuf_exp = "{\"status\":\"held\",\"reason\":\"insufficient_observation\",\"candidate_count\":1}";
+  let r2 = check_case(&insuf_in, &insuf_exp, 20101, 20199);
+  if r2 != 0 {
+    return r2;
+  }
+
+  let ambig_in = "{\"event\":{\"event_id\":\"evt-003\",\"target\":\"svc-api\",\"occurred_at_sec\":1700000080,\"now_sec\":1700000100,\"max_obs_age_sec\":60,\"observations\":[{\"obs_id\":\"obs-cpu-001\",\"target\":\"svc-api\",\"kind\":\"metric\",\"key\":\"error_rate_high\",\"observed_at_sec\":1700000090,\"is_refutation\":false}]},\"candidates\":[{\"cause_class\":\"process_hang\",\"target\":\"svc-api\",\"supporting_obs_ids\":[\"obs-cpu-001\"],\"refuting_obs_ids\":[],\"missing_keys\":[]},{\"cause_class\":\"memory_leak\",\"target\":\"svc-api\",\"supporting_obs_ids\":[\"obs-cpu-001\"],\"refuting_obs_ids\":[],\"missing_keys\":[]}],\"runbooks\":[{\"runbook_id\":\"rb-restart-api\",\"version\":\"v1\",\"digest\":\"sha256:abc123\",\"expected_digest\":\"sha256:abc123\",\"cause_class\":\"process_hang\",\"target_selector\":\"svc-api\",\"required_obs_keys\":[\"error_rate_high\"],\"excluded_obs_keys\":[],\"action\":\"container.restart\",\"ttl_sec\":300}]}".as_bytes();
+  let ambig_exp = "{\"status\":\"held\",\"reason\":\"ambiguous_candidate\",\"candidate_count\":2}";
+  let r3 = check_case(&ambig_in, &ambig_exp, 20201, 20299);
+  if r3 != 0 {
+    return r3;
+  }
+
+  let ver_in = "{\"event\":{\"event_id\":\"evt-004\",\"target\":\"svc-api\",\"occurred_at_sec\":1700000080,\"now_sec\":1700000100,\"max_obs_age_sec\":60,\"observations\":[{\"obs_id\":\"obs-cpu-001\",\"target\":\"svc-api\",\"kind\":\"metric\",\"key\":\"error_rate_high\",\"observed_at_sec\":1700000090,\"is_refutation\":false}]},\"candidates\":[{\"cause_class\":\"process_hang\",\"target\":\"svc-api\",\"supporting_obs_ids\":[\"obs-cpu-001\"],\"refuting_obs_ids\":[],\"missing_keys\":[]}],\"runbooks\":[{\"runbook_id\":\"rb-restart-api\",\"version\":\"v1\",\"digest\":\"sha256:tampered\",\"expected_digest\":\"sha256:abc123\",\"cause_class\":\"process_hang\",\"target_selector\":\"svc-api\",\"required_obs_keys\":[\"error_rate_high\"],\"excluded_obs_keys\":[],\"action\":\"container.restart\",\"ttl_sec\":300}]}".as_bytes();
+  let ver_exp = "{\"status\":\"held\",\"reason\":\"version_mismatch\",\"candidate_count\":1}";
+  return check_case(&ver_in, &ver_exp, 20301, 20399);
 }
