@@ -37,6 +37,18 @@ use vigil.execution.isolated_fault;
 use vigil.execution.recovery_with_window;
 use vigil.execution.review_auto_permit;
 
+use vigil.optimization.Candidate;
+use vigil.optimization.Policy;
+use vigil.optimization.Recommendation;
+use vigil.optimization.Snapshot;
+use vigil.optimization.Suggestion;
+use vigil.optimization.UsageBucket;
+use vigil.optimization.evaluate;
+use vigil.optimization.new_candidate;
+use vigil.optimization.new_policy;
+use vigil.optimization.new_snapshot;
+use vigil.optimization.new_usage_bucket;
+
 fn max_input_bytes() -> Int
   intent "提案 CLI の入力ファイル上限（64 KiB）"
   requires none
@@ -676,6 +688,195 @@ fn execution_decision(data: &Bytes) -> Result<String, String>
   return Err("unknown execution decision");
 }
 
+fn req_object(v: &JsonValue, fields: &List<JsonField>, key: &String) -> Result<List<JsonField>, String>
+  intent "必須のオブジェクトを読む"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = child(&fields, &key).ok_or("missing object field")?;
+  return object_fields(&v, idx).ok_or("expected object");
+}
+
+fn parse_policy(v: &JsonValue, fields: &List<JsonField>) -> Result<Policy, String>
+  intent "最適化の Policy 入力を型付きデータへ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  return Ok(new_policy(
+    req_int(&v, &fields, &"min_window_sec")?,
+    req_int(&v, &fields, &"max_age_sec")?,
+    req_int(&v, &fields, &"min_slo_margin_bps")?,
+    req_int(&v, &fields, &"ttl_sec")?,
+  ));
+}
+
+fn parse_usage_bucket(v: &JsonValue, fields: &List<JsonField>) -> Result<UsageBucket, String>
+  intent "最適化の UsageBucket 入力を型付きデータへ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  return Ok(new_usage_bucket(
+    req_str(&v, &fields, &"target")?,
+    req_int(&v, &fields, &"start_sec")?,
+    req_int(&v, &fields, &"end_sec")?,
+    req_str(&v, &fields, &"ref_id")?,
+    req_int(&v, &fields, &"allocated_units")?,
+    req_int(&v, &fields, &"peak_used_units")?,
+    req_int(&v, &fields, &"slo_margin_bps")?,
+    req_bool(&v, &fields, &"includes_load_peak")?,
+    req_bool(&v, &fields, &"includes_scheduled_work")?,
+  ));
+}
+
+fn parse_snapshot(v: &JsonValue, fields: &List<JsonField>) -> Result<Snapshot, String>
+  intent "最適化の Snapshot 入力を型付きデータへ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  return Ok(new_snapshot(
+    req_str(&v, &fields, &"target")?,
+    req_int(&v, &fields, &"at_sec")?,
+    req_str(&v, &fields, &"state")?,
+    req_str(&v, &fields, &"state_ref")?,
+    req_int(&v, &fields, &"assessed_proposed_units")?,
+    req_bool(&v, &fields, &"dependencies_ok")?,
+    req_str(&v, &fields, &"dependency_ref")?,
+    req_bool(&v, &fields, &"redundancy_ok")?,
+    req_str(&v, &fields, &"redundancy_ref")?,
+  ));
+}
+
+fn parse_candidate(v: &JsonValue, fields: &List<JsonField>) -> Result<Candidate, String>
+  intent "最適化の Candidate 入力を型付きデータへ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  return Ok(new_candidate(
+    req_str(&v, &fields, &"target")?,
+    req_int(&v, &fields, &"current_units")?,
+    req_int(&v, &fields, &"proposed_units")?,
+    req_int(&v, &fields, &"monthly_savings_minor")?,
+    req_str(&v, &fields, &"currency")?,
+    req_str(&v, &fields, &"estimate_ref")?,
+    req_str(&v, &fields, &"impact")?,
+    req_str(&v, &fields, &"rollback")?,
+  ));
+}
+
+fn format_optimization(recommendation: &Recommendation, candidate: &Candidate, snapshot: &Snapshot, buckets: &List<UsageBucket>) -> String
+  intent "変更管理に渡す提案と観測参照を JSON で出力する"
+  requires none
+  ensures none
+  effects none
+{
+  let action = match recommendation.suggestion {
+    Suggestion.StopUnused => "stop_unused",
+    Suggestion.ReduceAllocation => "reduce_allocation",
+  };
+  let mut b = "{\"status\":\"proposed\"".as_bytes();
+  b = append_str(b, &",\"suggestion\":");
+  b = append_json_string(b, &action);
+  b = append_str(b, &",\"target\":");
+  b = append_json_string(b, &candidate.target);
+  b = append_str(b, &",\"current_units\":");
+  b = append_str(b, &int_to_string(candidate.current_units));
+  b = append_str(b, &",\"proposed_units\":");
+  b = append_str(b, &int_to_string(candidate.proposed_units));
+  b = append_str(b, &",\"monthly_savings_minor\":");
+  b = append_str(b, &int_to_string(candidate.monthly_savings_minor));
+  b = append_str(b, &",\"currency\":");
+  b = append_json_string(b, &candidate.currency);
+  b = append_str(b, &",\"estimate_ref\":");
+  b = append_json_string(b, &candidate.estimate_ref);
+  b = append_str(b, &",\"impact\":");
+  b = append_json_string(b, &candidate.impact);
+  b = append_str(b, &",\"rollback\":");
+  b = append_json_string(b, &candidate.rollback);
+  b = append_str(b, &",\"expires_at_sec\":");
+  b = append_str(b, &int_to_string(recommendation.expires_at_sec));
+  b = append_str(b, &",\"window_start_sec\":");
+  b = append_str(b, &int_to_string(recommendation.window_start_sec));
+  b = append_str(b, &",\"window_end_sec\":");
+  b = append_str(b, &int_to_string(recommendation.window_end_sec));
+  b = append_str(b, &",\"peak_used_units\":");
+  b = append_str(b, &int_to_string(recommendation.peak_used_units));
+  b = append_str(b, &",\"worst_slo_margin_bps\":");
+  b = append_str(b, &int_to_string(recommendation.worst_slo_margin_bps));
+  b = append_str(b, &",\"state_ref\":");
+  b = append_json_string(b, &snapshot.state_ref);
+  b = append_str(b, &",\"dependency_ref\":");
+  b = append_json_string(b, &snapshot.dependency_ref);
+  b = append_str(b, &",\"redundancy_ref\":");
+  b = append_json_string(b, &snapshot.redundancy_ref);
+  b = append_str(b, &",\"usage_refs\":[");
+  let mut i = 0;
+  while i < buckets.len() {
+    if i > 0 {
+      b = append_str(b, &",");
+    }
+    match buckets.get(i) {
+      Some(bucket) => { b = append_json_string(b, &bucket.ref_id); }
+      None => {}
+    }
+    i = i + 1;
+  }
+  b = append_str(b, &"]}");
+  return b.to_string_utf8().unwrap_or("");
+}
+
+fn optimization_from_json(v: &JsonValue, now: Int) -> Result<String, String>
+  intent "観測と運用ポリシーを解釈し、根拠付き提案を評価する"
+  requires none
+  ensures none
+  effects none
+{
+  let root = object_fields(&v, v.root()).ok_or("root must be object")?;
+  let policy = parse_policy(&v, &req_object(&v, &root, &"policy")?)?;
+  let snapshot = parse_snapshot(&v, &req_object(&v, &root, &"snapshot")?)?;
+  let candidate = parse_candidate(&v, &req_object(&v, &root, &"candidate")?)?;
+  let items_idx = child(&root, &"usage").ok_or("missing usage")?;
+  let items = array_items(&v, items_idx).ok_or("expected usage array")?;
+  let mut buckets = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let idx = match items.get(i) {
+      Some(n) => n + 0,
+      None => 0 - 1,
+    };
+    let fields = object_fields(&v, idx).ok_or("expected usage bucket")?;
+    buckets.push(parse_usage_bucket(&v, &fields)?);
+    i = i + 1;
+  }
+  let recommendation = evaluate(now, &policy, &snapshot, &candidate, &buckets)?;
+  return Ok(format_optimization(&recommendation, &candidate, &snapshot, &buckets));
+}
+
+pub fn optimize_from_bytes(data: &Bytes, now: Int) -> Result<String, String>
+  intent "読み取り専用の平時最適化を評価し、観測の不備を保留として返す"
+  requires none
+  ensures none
+  effects none
+{
+  if data.byte_len() > max_input_bytes() {
+    return Err("input too large");
+  }
+  let v = json.parse(&data).map_err(|e| "invalid json")?;
+  match optimization_from_json(&v, now) {
+    Ok(out) => { return Ok(out); }
+    Err(reason) => {
+      let mut b = "{\"status\":\"held\",\"reason\":".as_bytes();
+      b = append_json_string(b, &reason);
+      b = append_str(b, &"}");
+      return Ok(b.to_string_utf8().unwrap_or(""));
+    }
+  }
+}
+
 fn dispatch_read_only(cmd: &String, data: &Bytes) -> Result<String, String>
   intent "読み取り専用の提案と実行判定を振り分ける"
   requires none
@@ -696,10 +897,10 @@ pub fn run(argv: &List<String>) -> Int
   intent "CLI 引数を解釈し、読み取り専用で固定入力から提案を出力する"
   requires none
   ensures result >= 0 && result <= 2
-  effects console, fs.read
+  effects console, fs.read, clock
 {
   if argv.len() < 3 {
-    console.err(&"usage: vigil-ops propose --input <file>");
+    console.err(&"usage: vigil-ops <propose|optimize> --input <file>");
     return 2;
   }
   let cmd = match argv.get(0) {
@@ -714,13 +915,19 @@ pub fn run(argv: &List<String>) -> Int
     Some(s) => s.clone(),
     None => "",
   };
-  if (cmd != "propose" && cmd != "execution-plan" && cmd != "execution-decision") || flag != "--input" || path == "" {
-    console.err(&"usage: vigil-ops propose --input <file>");
+  if (cmd != "propose" && cmd != "execution-plan" && cmd != "execution-decision" && cmd != "optimize") || flag != "--input" || path == "" {
+    console.err(&"usage: vigil-ops <propose|optimize> --input <file>");
     return 2;
   }
   match fs.read_bytes(&Path.new(&path), max_input_bytes()) {
     Ok(data) => {
-      let decision = dispatch_read_only(&cmd, &data);
+      let decision = match cmd == "optimize" {
+        true => match clock.unix_seconds() {
+          Some(now) => optimize_from_bytes(&data, now + 0),
+          None => Err("clock unavailable"),
+        },
+        false => dispatch_read_only(&cmd, &data),
+      };
       match decision {
         Ok(out) => {
           console.log(&out);
@@ -743,7 +950,7 @@ pub fn main() -> Int
   intent "提案 CLI 入口（--raw-argv、書き込み能力なし）"
   requires none
   ensures none
-  effects console, env, fs.read, process
+  effects console, env, fs.read, clock, process
 {
   let code = run(&env.args());
   process.exit(code);

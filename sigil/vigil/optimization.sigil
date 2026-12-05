@@ -1,0 +1,225 @@
+// ADR 0079 決定 7・8・9。復旧の計画・許可型とは独立した提案の純粋核。
+module vigil.optimization
+  targets server
+  trust none
+
+pub struct Policy {
+  min_window_sec: Int,
+  max_age_sec: Int,
+  min_slo_margin_bps: Int,
+  ttl_sec: Int,
+}
+
+pub struct UsageBucket {
+  target: String,
+  start_sec: Int,
+  end_sec: Int,
+  ref_id: String,
+  allocated_units: Int,
+  peak_used_units: Int,
+  slo_margin_bps: Int,
+  includes_load_peak: Bool,
+  includes_scheduled_work: Bool,
+}
+
+pub struct Snapshot {
+  target: String,
+  at_sec: Int,
+  state: String,
+  state_ref: String,
+  assessed_proposed_units: Int,
+  dependencies_ok: Bool,
+  dependency_ref: String,
+  redundancy_ok: Bool,
+  redundancy_ref: String,
+}
+
+pub struct Candidate {
+  target: String,
+  current_units: Int,
+  proposed_units: Int,
+  monthly_savings_minor: Int,
+  currency: String,
+  estimate_ref: String,
+  impact: String,
+  rollback: String,
+}
+
+pub enum Suggestion {
+  StopUnused,
+  ReduceAllocation,
+}
+
+pub struct Recommendation {
+  suggestion: Suggestion,
+  peak_used_units: Int,
+  worst_slo_margin_bps: Int,
+  window_start_sec: Int,
+  window_end_sec: Int,
+  expires_at_sec: Int,
+}
+
+pub fn new_policy(min_window_sec: Int, max_age_sec: Int, min_slo_margin_bps: Int, ttl_sec: Int) -> Policy
+  intent "型付きの Policy 入力を構築する"
+  requires none
+  ensures none
+  effects none
+{
+  return Policy {
+    min_window_sec: min_window_sec,
+    max_age_sec: max_age_sec,
+    min_slo_margin_bps: min_slo_margin_bps,
+    ttl_sec: ttl_sec,
+  };
+}
+
+pub fn new_usage_bucket(target: String, start_sec: Int, end_sec: Int, ref_id: String, allocated_units: Int, peak_used_units: Int, slo_margin_bps: Int, includes_load_peak: Bool, includes_scheduled_work: Bool) -> UsageBucket
+  intent "型付きの UsageBucket 入力を構築する"
+  requires none
+  ensures none
+  effects none
+{
+  return UsageBucket {
+    target: target,
+    start_sec: start_sec,
+    end_sec: end_sec,
+    ref_id: ref_id,
+    allocated_units: allocated_units,
+    peak_used_units: peak_used_units,
+    slo_margin_bps: slo_margin_bps,
+    includes_load_peak: includes_load_peak,
+    includes_scheduled_work: includes_scheduled_work,
+  };
+}
+
+pub fn new_snapshot(target: String, at_sec: Int, target_state: String, state_ref: String, assessed_proposed_units: Int, dependencies_ok: Bool, dependency_ref: String, redundancy_ok: Bool, redundancy_ref: String) -> Snapshot
+  intent "型付きの Snapshot 入力を構築する"
+  requires none
+  ensures none
+  effects none
+{
+  return Snapshot {
+    target: target,
+    at_sec: at_sec,
+    state: target_state,
+    state_ref: state_ref,
+    assessed_proposed_units: assessed_proposed_units,
+    dependencies_ok: dependencies_ok,
+    dependency_ref: dependency_ref,
+    redundancy_ok: redundancy_ok,
+    redundancy_ref: redundancy_ref,
+  };
+}
+
+pub fn new_candidate(target: String, current_units: Int, proposed_units: Int, monthly_savings_minor: Int, currency: String, estimate_ref: String, impact: String, rollback: String) -> Candidate
+  intent "型付きの Candidate 入力を構築する"
+  requires none
+  ensures none
+  effects none
+{
+  return Candidate {
+    target: target,
+    current_units: current_units,
+    proposed_units: proposed_units,
+    monthly_savings_minor: monthly_savings_minor,
+    currency: currency,
+    estimate_ref: estimate_ref,
+    impact: impact,
+    rollback: rollback,
+  };
+}
+
+pub fn evaluate(now: Int, policy: &Policy, snapshot: &Snapshot, candidate: &Candidate, buckets: &List<UsageBucket>) -> Result<Recommendation, String>
+  intent "対象の健全性・観測窓・変更後の依存と冗長性を照合し、平時の提案か保留を返す"
+  requires none
+  ensures none
+  effects none
+{
+  // UNIX 秒と期間を 64 ビット加減算の安全な範囲に制限する。
+  if now <= 0 || now > 253402300799 || policy.min_window_sec <= 0 || policy.min_window_sec > now
+      || policy.max_age_sec <= 0 || policy.max_age_sec > now || policy.ttl_sec <= 0 || policy.ttl_sec > now
+      || policy.min_slo_margin_bps <= 0 || policy.min_slo_margin_bps > 10000 {
+    return Err("invalid_policy");
+  }
+  if candidate.target == "" || snapshot.target != candidate.target || snapshot.state_ref == ""
+      || snapshot.at_sec < 0 || snapshot.at_sec > now || now - snapshot.at_sec >= policy.max_age_sec {
+    return Err("missing_target_state");
+  }
+  if snapshot.state != "healthy" {
+    return Err("target_not_healthy");
+  }
+  if snapshot.assessed_proposed_units != candidate.proposed_units || !snapshot.dependencies_ok || snapshot.dependency_ref == "" {
+    return Err("dependencies_unconfirmed");
+  }
+  if !snapshot.redundancy_ok || snapshot.redundancy_ref == "" {
+    return Err("redundancy_unconfirmed");
+  }
+  if candidate.current_units <= 0 || candidate.proposed_units < 0 || candidate.proposed_units >= candidate.current_units
+      || candidate.monthly_savings_minor <= 0 || candidate.currency == "" || candidate.estimate_ref == ""
+      || candidate.impact == "" || candidate.rollback == "" {
+    return Err("incomplete_candidate");
+  }
+
+  let mut start = 0;
+  let mut end = 0;
+  let mut peak = 0;
+  let mut worst_margin = 10000;
+  let mut covered_peak = false;
+  let mut covered_schedule = false;
+  let mut i = 0;
+  while i < buckets.len() {
+    match buckets.get(i) {
+      Some(bucket) => {
+        if bucket.target != candidate.target || bucket.start_sec < 0 || bucket.end_sec <= bucket.start_sec || bucket.end_sec > snapshot.at_sec
+            || bucket.ref_id == "" || bucket.allocated_units != candidate.current_units
+            || bucket.peak_used_units < 0 || (i > 0 && bucket.start_sec != end) {
+          return Err("incomplete_observation");
+        }
+        if bucket.slo_margin_bps < policy.min_slo_margin_bps || bucket.slo_margin_bps > 10000 {
+          return Err("insufficient_slo_margin");
+        }
+        if i == 0 {
+          start = bucket.start_sec;
+        }
+        end = bucket.end_sec;
+        if bucket.peak_used_units > peak {
+          peak = bucket.peak_used_units;
+        }
+        if bucket.slo_margin_bps < worst_margin {
+          worst_margin = bucket.slo_margin_bps;
+        }
+        covered_peak = covered_peak || bucket.includes_load_peak;
+        covered_schedule = covered_schedule || bucket.includes_scheduled_work;
+      }
+      None => { return Err("incomplete_observation"); }
+    }
+    i = i + 1;
+  }
+  if end - start < policy.min_window_sec || now - end >= policy.max_age_sec || !covered_peak || !covered_schedule {
+    return Err("incomplete_observation");
+  }
+
+  let mut suggestion = Suggestion.ReduceAllocation;
+  if candidate.proposed_units == 0 {
+    if peak != 0 {
+      return Err("resource_in_use");
+    }
+    suggestion = Suggestion.StopUnused;
+  } else if peak >= candidate.proposed_units {
+    return Err("insufficient_capacity");
+  }
+
+  let evidence_expiry = end + policy.max_age_sec;
+  let mut expires = now + policy.ttl_sec;
+  if evidence_expiry < expires {
+    expires = evidence_expiry;
+  }
+  return Ok(Recommendation {
+    suggestion: suggestion,
+    peak_used_units: peak,
+    worst_slo_margin_bps: worst_margin,
+    window_start_sec: start,
+    window_end_sec: end,
+    expires_at_sec: expires,
+  });
+}
