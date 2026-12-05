@@ -32,7 +32,8 @@ use vigil.core.plan_id;
 use vigil.core.plan_runbook_digest;
 use vigil.core.plan_runbook_version;
 use vigil.execution.authorize;
-use vigil.execution.recovery;
+use vigil.execution.isolated_fault;
+use vigil.execution.recovery_with_window;
 
 fn max_input_bytes() -> Int
   intent "提案 CLI の入力ファイル上限（64 KiB）"
@@ -557,7 +558,7 @@ pub fn propose_from_bytes(data: &Bytes) -> Result<String, String>
 }
 
 fn execution_decision(data: &Bytes) -> Result<String, String>
-  intent "型付きの模擬実行境界から承認または復旧判定を返す"
+  intent "型付き境界から障害、承認または復旧の判定を返す"
   requires none
   ensures none
   effects none
@@ -565,8 +566,18 @@ fn execution_decision(data: &Bytes) -> Result<String, String>
   let v = json.parse(&data).map_err(|e| "invalid json")?;
   let root = object_fields(&v, v.root()).ok_or("root must be object")?;
   let now = req_int(&v, &root, &"now")?;
-  let expiry = req_int(&v, &root, &"expiry")?;
   let kind = req_str(&v, &root, &"kind")?;
+  if kind == "isolated-fault" {
+    let heartbeat_at = req_int(&v, &root, &"heartbeat_at")?;
+    let metric_at = req_int(&v, &root, &"metric_at")?;
+    let heartbeat_dead = req_bool(&v, &root, &"heartbeat_dead")?;
+    let metric_raised = req_bool(&v, &root, &"metric_raised")?;
+    if isolated_fault(now, heartbeat_at, metric_at, heartbeat_dead, metric_raised) {
+      return Ok("fault");
+    }
+    return Ok("no_fault");
+  }
+  let expiry = req_int(&v, &root, &"expiry")?;
   if kind == "authorize" {
     let stopped = req_bool(&v, &root, &"stopped")?;
     let approved = req_str(&v, &root, &"approved")?;
@@ -579,7 +590,7 @@ fn execution_decision(data: &Bytes) -> Result<String, String>
     let limit = req_int(&v, &root, &"limit")?;
     return Ok(authorize(now, expiry, stopped, &approved, &current, &action, &environment, &service, &granted_service, units, limit));
   }
-  if kind == "recovery" {
+  if kind == "recovery" || kind == "isolated-recovery" {
     let completed = req_int(&v, &root, &"completed")?;
     let receipt = req_str(&v, &root, &"receipt")?;
     let window = req_int(&v, &root, &"window")?;
@@ -615,13 +626,13 @@ fn execution_decision(data: &Bytes) -> Result<String, String>
       }
       i = i + 1;
     }
-    return Ok(recovery(now, expiry, completed, &receipt, first, last, count, window, healthy));
+    return Ok(recovery_with_window(now, expiry, completed, &receipt, first, last, count, window, healthy, kind == "isolated-recovery"));
   }
   return Err("unknown execution decision");
 }
 
 fn dispatch_read_only(cmd: &String, data: &Bytes) -> Result<String, String>
-  intent "読み取り専用の提案と模擬実行判定を振り分ける"
+  intent "読み取り専用の提案と実行判定を振り分ける"
   requires none
   ensures none
   effects none

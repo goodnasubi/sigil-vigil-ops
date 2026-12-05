@@ -1,0 +1,9 @@
+{
+  "runbook_id": "restart",
+  "version": "1",
+  "cause_class": "heartbeat_lost",
+  "required_obs_keys": ["down"],
+  "excluded_obs_keys": [],
+  "action": "restart",
+  "ttl_sec": 120
+}

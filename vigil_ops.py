@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Linux host adapter for the stage 2 mock execution CLI."""
+"""Linux host adapter for Mamoru proposal, approval and execution."""
 
 import argparse
+from contextlib import contextmanager
+import hmac
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import fcntl
 import hashlib
 import json
@@ -11,6 +14,8 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+
+from real_components import HOST, RealComponents
 
 
 def encode(value):
@@ -100,6 +105,37 @@ class Journal:
         return json.loads(row[0]) if row else None
 
 
+    def proposals(self):
+        rows = self.db.execute(
+            "SELECT plan_id, data FROM audit WHERE kind = 'detection' ORDER BY sequence"
+        )
+        return {plan_id: json.loads(data) for plan_id, data in rows}
+
+    def target_busy(self, target):
+        rows = self.db.execute(
+            """SELECT intent.data FROM audit intent
+               WHERE intent.kind = 'intent'
+               AND NOT EXISTS (
+                 SELECT 1 FROM audit result WHERE result.plan_id = intent.plan_id
+                 AND result.kind = 'result'
+                 AND json_extract(result.data, '$.blocks_target') IS NOT 1
+               )"""
+        )
+        return any(json.loads(data)["plan"]["target"] == target for (data,) in rows)
+
+
+@contextmanager
+def locked_journal(path):
+    database = path.resolve()
+    with database.with_suffix(database.suffix + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        journal = Journal(database)
+        try:
+            yield journal
+        finally:
+            journal.db.close()
+
+
 def inspect_plan(sigil, source, current=None):
     proposal = sigil.plan(source, current)
     if proposal["status"] != "planned":
@@ -179,23 +215,28 @@ def outcome(journal, plan_id, now, status, **details):
     return status
 
 
-def execute(args, sigil, journal, clock):
+def execute(args, sigil, journal, clock, real):
     plan_id = args.plan_id
     journal.append(plan_id, "attempt", clock(), {})
     final = journal.latest(plan_id, "result")
-    if final:
+    if final and not final.get("blocks_target"):
         journal.append(plan_id, "duplicate", clock(), final)
         return "duplicate"
     request = journal.latest(plan_id, "intent")
-    destination = MockDestination(journal, args.destination, clock)
+    destination = None if real else MockDestination(journal, args.destination, clock)
+    if request and (request.get("real_config") != (real.config if real else None)):
+        raise ValueError("intent belongs to a different destination")
     if request is None:
         approval = journal.latest(plan_id, "approval")
         if approval is None:
             journal.append(plan_id, "refusal", clock(), dict(status="approval_required"))
             return "approval_required"
 
-        source = read_json(args.input)
+        source = plan_source(args, journal, real, plan_id)
         plan = inspect_plan(sigil, source)
+        if not plan or (plan["environment"] == "isolated") != bool(real):
+            journal.append(plan_id, "refusal", clock(), dict(status="destination_mismatch"))
+            return "destination_mismatch"
         live = inspect_plan(sigil, source, clock())
         approved_plan = approval["plan"]
         if live:
@@ -214,11 +255,44 @@ def execute(args, sigil, journal, clock):
 
         request = dict(request_id=fingerprint(approval), plan=approved_plan,
                        principal="vigil-mock-executor", operator=approval["operator"])
+        if real:
+            if journal.target_busy(real.target):
+                journal.append(plan_id, "refusal", clock(), dict(status="target_busy"))
+                return "target_busy"
+            try:
+                if not confirmed_fault(sigil, real, clock(), source["event"]["event_id"]):
+                    return outcome(journal, plan_id, clock(), "conditions_changed", handoff=True)
+                before = real.component_state()
+                real.prepare_workflow()
+                run_id = "mamoru-" + request["request_id"][:56]
+                existing = real.lookup(run_id)
+                if existing == "unknown":
+                    raise ValueError("could not establish Run ID availability")
+                if existing != "missing":
+                    return outcome(journal, plan_id, clock(), "run_id_already_present",
+                                   request_id=run_id, handoff=True)
+                if not confirmed_fault(sigil, real, clock(), source["event"]["event_id"]):
+                    return outcome(journal, plan_id, clock(), "conditions_changed", handoff=True)
+            except (KeyError, TypeError, ValueError):
+                journal.append(plan_id, "boundary_unavailable", clock(), {})
+                return "boundary_unavailable"
+            request.update(request_id=run_id,
+                           real_config=real.config, before=before,
+                           principal="vigil-orchestra-executor", deadline=clock() + 60)
         journal.append(plan_id, "intent", clock(), request)
         now = clock()
         if now >= approved_plan["expires_at_sec"] or os.path.lexists(args.stop_file):
             return outcome(journal, plan_id, now, "dispatch_stopped", handoff=True)
-        destination.submit(request)
+        if real:
+            try:
+                real.submit(request["request_id"])
+            except (KeyError, TypeError, ValueError):
+                journal.append(plan_id, "dispatch_unconfirmed", clock(), {})
+        else:
+            destination.submit(request)
+
+    if real:
+        return reconcile(journal, sigil, plan_id, request, real, clock)
 
     request_id = request["request_id"]
     receipt, completed = destination.lookup(request_id)
@@ -242,68 +316,269 @@ def execute(args, sigil, journal, clock):
     return outcome(journal, plan_id, clock(), status, handoff=status != "recovered", **details)
 
 
+def reconcile(journal, sigil, plan_id, request, real, clock):
+    run_id = request["request_id"]
+    plan = request["plan"]
+    now = clock()
+    receipt = journal.latest(plan_id, "receipt")
+    if receipt is None:
+        terminal = ("succeeded", "failed", "cancelled")
+        try:
+            state = real.lookup(run_id)
+            after = real.component_state() if state in terminal else None
+        except (KeyError, TypeError, ValueError):
+            state, after = "unknown", None
+        if after is None:
+            journal.append(plan_id, "run_observed", now, dict(request_id=run_id, state=state))
+            if now < request["deadline"]:
+                return "awaiting_run"
+            if journal.latest(plan_id, "result"):
+                return "unknown_state"
+            return outcome(journal, plan_id, now, "unknown_state",
+                           request_id=run_id, handoff=True, blocks_target=True)
+        receipt = dict(request_id=run_id, state=state, completed=clock(), component=after)
+        journal.append(plan_id, "receipt", clock(), receipt)
+
+    completed = receipt["completed"]
+    if receipt["state"] != "succeeded" or receipt["component"]["state"] != "running":
+        return outcome(journal, plan_id, clock(), "restart_unconfirmed", request_id=run_id, handoff=True)
+    expiry = completed + plan["verification_ttl"]
+    try:
+        samples = real.recovery_samples(clock, completed, plan["window"], expiry)
+    except (KeyError, TypeError, ValueError):
+        samples = []
+    now = clock()
+    status = sigil.decision(kind="isolated-recovery", now=now, expiry=expiry,
+                            completed=completed, receipt="completed", window=plan["window"],
+                            target=plan["target"], observed_target=real.target, samples=samples)
+    if status == "verifying":
+        journal.append(plan_id, "verifying", now, dict(samples=samples))
+        return status
+    return outcome(journal, plan_id, now, status, request_id=run_id, observations=samples,
+                   handoff=status != "recovered")
+
+
+def plan_source(args, journal, real, plan_id):
+    if real is None:
+        if not args.input:
+            raise ValueError("--input is required for mock execution")
+        return read_json(args.input)
+    detection = journal.latest(plan_id, "detection")
+    if not detection or detection["config"] != real.config:
+        raise ValueError("no detection from this isolated configuration")
+    source = detection["source"]
+    if source["runbooks"] != [isolated_runbook(real.target)]:
+        raise ValueError("runbook changed since detection")
+    return source
+
+
+def runbook_digest(runbook):
+    fields = ("runbook_id", "version", "cause_class", "target_selector",
+              "required_obs_keys", "excluded_obs_keys", "action", "ttl_sec")
+    body = json.dumps([runbook[key] for key in fields], ensure_ascii=False, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(body.encode()).hexdigest()
+
+
+def isolated_runbook(target):
+    path = Path(__file__).resolve().parent / "runbooks" / "mamoru-restart.json"
+    runbook = dict(read_json(path), target_selector=target)
+    digest = runbook_digest(runbook)
+    return dict(runbook, digest=digest, expected_digest=digest)
+
+
+def confirmed_fault(sigil, real, now, heartbeat=None):
+    evidence = real.fault_evidence(now)
+    if heartbeat is not None and evidence["heartbeat"] != heartbeat:
+        return None
+    if sigil.decision(kind="isolated-fault", now=now, **evidence["values"]) == "fault":
+        return evidence
+    return None
+
+
+def detect(sigil, journal, real, clock):
+    now = clock()
+    evidence = confirmed_fault(sigil, real, now)
+    if evidence is None:
+        return dict(status="no_fault")
+    target = real.target
+    event_id = evidence["heartbeat"]
+    source = dict(
+        event=dict(event_id=event_id, target=target, occurred_at_sec=evidence["values"]["metric_at"], now_sec=now,
+                   max_obs_age_sec=120, observations=[
+                       dict(obs_id=evidence["metric"], target=target, kind="metric", key="down",
+                            observed_at_sec=evidence["values"]["metric_at"], is_refutation=False),
+                   ]),
+        candidates=[dict(cause_class="heartbeat_lost", target=target, supporting_obs_ids=[evidence["metric"]],
+                         refuting_obs_ids=[], missing_keys=[])],
+        runbooks=[isolated_runbook(target)],
+        scope=dict(environment="isolated", expected_state="dead", units=1,
+                   window_sec=real.config["window_sec"],
+                   verification_ttl_sec=real.config["verification_ttl_sec"]),
+        grant=dict(service=target, max_units=1),
+    )
+    plan = inspect_plan(sigil, source)
+    if plan is None:
+        return dict(status="held")
+    plan_id = plan["plan_id"]
+    if journal.latest(plan_id, "detection"):
+        return dict(status="duplicate", plan_id=plan_id)
+    journal.append(plan_id, "detection", now, dict(
+        config=real.config, source=source, plan=plan, confirmation=binding(plan, source),
+        evidence=evidence, beacon=real.beacon_status(),
+    ))
+    return dict(status="planned", plan_id=plan_id)
+
+
+def serve(args, sigil, real, clock):
+    token = os.environ["MAMORU_RECEIVER_BEARER"]
+    if not token or not token.isascii() or any(char.isspace() for char in token):
+        raise ValueError("invalid receiver bearer")
+    expected = ("Bearer " + token).encode()
+
+    class Receiver(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(3)
+            super().setup()
+
+        def do_POST(self):
+            values = self.headers.get_all("Authorization", [])
+            status, payload = 401, dict(status="unauthorized")
+            if len(values) == 1 and hmac.compare_digest(values[0].encode(), expected):
+                if self.path != "/events":
+                    status, payload = 404, dict(status="not_found")
+                elif (self.headers.get_all("Content-Length", []) not in ([], ["0"])
+                      or "Transfer-Encoding" in self.headers):
+                    status, payload = 400, dict(status="unexpected_body")
+                else:
+                    try:
+                        with locked_journal(args.database) as journal:
+                            payload = detect(sigil, journal, real, clock)
+                        status = 200
+                    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError,
+                            subprocess.SubprocessError):
+                        status, payload = 503, dict(status="observation_unavailable")
+            body = encode(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer((HOST, args.port), Receiver) as server:
+        server.serve_forever()
+
+
+def current_status(journal, plan_id, detection):
+    plan = detection["plan"]
+    result = journal.latest(plan_id, "result")
+    receipt = journal.latest(plan_id, "receipt")
+    intent = journal.latest(plan_id, "intent")
+    issue = None
+    if result and result["status"] == "recovered":
+        issue = dict(title=f"{plan['target']} の heartbeat 停止原因を調査する",
+                     evidence_refs=[detection["evidence"][key] for key in ("heartbeat", "metric")] + [
+                         sample["ref"] for sample in result["observations"]],
+                     impact="対象部品の heartbeat 停止と障害指標の悪化",
+                     mitigation="承認付き Orchestra restart",
+                     owning_component=plan["target"])
+    return dict(plan=plan, confirmation=detection["confirmation"],
+                result=result, receipt=receipt, intent=intent,
+                approval=journal.latest(plan_id, "approval"),
+                run_observed=journal.latest(plan_id, "run_observed"),
+                verification=journal.latest(plan_id, "verifying"),
+                evidence=detection["evidence"], beacon=detection["beacon"], issue_draft=issue)
+
+
 def run(args, clock=lambda: int(time.time())):
     sigil = Sigil(args.sigil)
-    if args.command == "inspect":
+    config_path = getattr(args, "real_config", None)
+    real = RealComponents(read_json(config_path)) if config_path else None
+    if args.command == "serve":
+        return serve(args, sigil, real, clock)
+    if args.command == "inspect" and not real:
         source = read_json(args.input)
         plan = inspect_plan(sigil, source)
         if plan is None:
             return dict(status="held")
         return dict(status="planned", plan=plan, confirmation=binding(plan, source))
 
-    database = args.database.resolve()
-    with database.with_suffix(database.suffix + ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        journal = Journal(database)
-        try:
-            if args.command == "execute":
-                try:
-                    return dict(status=execute(args, sigil, journal, clock))
-                except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-                    journal.append(args.plan_id, "interrupted", clock(), {})
-                    raise
-
-            journal.append(args.plan_id, "approval_attempt", clock(), {})
+    with locked_journal(args.database) as journal:
+        if args.command == "status":
+            return dict(status="ok", plans={
+                plan_id: current_status(journal, plan_id, detection)
+                for plan_id, detection in journal.proposals().items()
+            })
+        if args.command == "inspect":
+            source = plan_source(args, journal, real, args.plan_id)
+            plan = inspect_plan(sigil, source)
+            return dict(status="planned", plan=plan, confirmation=binding(plan, source))
+        if args.command == "execute":
             try:
-                source = read_json(args.input)
-                plan = inspect_plan(sigil, source)
+                return dict(status=execute(args, sigil, journal, clock, real))
             except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-                journal.append(args.plan_id, "refusal", clock(), dict(status="invalid_approval_input"))
+                journal.append(args.plan_id, "interrupted", clock(), {})
                 raise
-            now = clock()
-            if (not plan or plan["plan_id"] != args.plan_id
-                    or binding(plan, source) != args.confirm or not args.operator.strip()
-                    or not source["event"]["now_sec"] <= now < plan["expires_at_sec"]
-                    or journal.latest(args.plan_id, "approval")):
-                journal.append(args.plan_id, "refusal", clock(), dict(status="approval_refused"))
-                return dict(status="approval_refused")
-            journal.append(args.plan_id, "approval", now, dict(
-                plan=plan, binding=args.confirm, operator=args.operator, candidates=candidate_refs(source),
-            ))
-            return dict(status="approved")
-        finally:
-            journal.db.close()
+
+        journal.append(args.plan_id, "approval_attempt", clock(), {})
+        try:
+            source = plan_source(args, journal, real, args.plan_id)
+            plan = inspect_plan(sigil, source)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            journal.append(args.plan_id, "refusal", clock(), dict(status="invalid_approval_input"))
+            raise
+        now = clock()
+        if (not plan or plan["plan_id"] != args.plan_id
+                or (plan["environment"] == "isolated") != bool(real)
+                or binding(plan, source) != args.confirm or not args.operator.strip()
+                or not source["event"]["now_sec"] <= now < plan["expires_at_sec"]
+                or journal.latest(args.plan_id, "approval")):
+            journal.append(args.plan_id, "refusal", clock(), dict(status="approval_refused"))
+            return dict(status="approval_refused")
+        journal.append(args.plan_id, "approval", now, dict(
+            plan=plan, binding=args.confirm, operator=args.operator, candidates=candidate_refs(source),
+        ))
+        return dict(status="approved")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sigil", type=Path, required=True, help="compiled vigil.cli binary")
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("inspect", "approve", "execute"):
+    for command in ("inspect", "approve", "execute", "serve", "status"):
         sub = commands.add_parser(command)
-        sub.add_argument("--input", type=Path, required=True)
-        if command != "inspect":
-            sub.add_argument("--database", type=Path, required=True)
-            sub.add_argument("--plan-id", required=True)
+        sub.add_argument("--database", type=Path)
+        if command != "status":
+            sub.add_argument("--real-config", type=Path)
+        if command in ("inspect", "approve", "execute"):
+            sub.add_argument("--input", type=Path)
+            sub.add_argument("--plan-id")
         if command == "approve":
             sub.add_argument("--operator", required=True)
             sub.add_argument("--confirm", required=True)
         if command == "execute":
-            for option in ("destination", "observations", "stop-file"):
-                sub.add_argument(f"--{option}", type=Path, required=True)
+            sub.add_argument("--destination", type=Path)
+            sub.add_argument("--observations", type=Path)
+            sub.add_argument("--stop-file", type=Path, required=True)
+        if command == "serve":
+            sub.add_argument("--port", type=int, required=True)
+
+    args = parser.parse_args()
+    real = getattr(args, "real_config", None)
+    if args.command == "serve" and not real:
+        parser.error("serve requires --real-config")
+    if args.command == "inspect" and not real:
+        if args.input is None:
+            parser.error("inspect requires --input or --real-config")
+    elif args.database is None:
+        parser.error("--database is required")
+    if args.command in ("inspect", "approve", "execute"):
+        if (real or args.command != "inspect") and not args.plan_id:
+            parser.error("--plan-id is required")
+        if args.command == "execute" and not real and not (args.destination and args.observations):
+            parser.error("mock execute requires --destination and --observations")
 
     try:
-        result = run(parser.parse_args())
+        result = run(args)
     except sqlite3.Error:
         print(encode(dict(status="audit_unavailable")))
         return 2
@@ -311,7 +586,7 @@ def main():
         print(encode(dict(status="boundary_error")))
         return 2
     print(encode(result))
-    return 0 if result["status"] in ("planned", "approved", "recovered") else 1
+    return 0 if result["status"] in ("planned", "approved", "recovered", "ok") else 1
 
 
 if __name__ == "__main__":
