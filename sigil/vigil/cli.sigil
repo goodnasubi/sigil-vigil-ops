@@ -32,8 +32,10 @@ use vigil.core.plan_id;
 use vigil.core.plan_runbook_digest;
 use vigil.core.plan_runbook_version;
 use vigil.execution.authorize;
+use vigil.execution.authorize_auto;
 use vigil.execution.isolated_fault;
 use vigil.execution.recovery_with_window;
+use vigil.execution.review_auto_permit;
 
 fn max_input_bytes() -> Int
   intent "提案 CLI の入力ファイル上限（64 KiB）"
@@ -578,6 +580,49 @@ fn execution_decision(data: &Bytes) -> Result<String, String>
     return Ok("no_fault");
   }
   let expiry = req_int(&v, &root, &"expiry")?;
+  if kind == "review-auto-permit" {
+    let owner_present = req_bool(&v, &root, &"owner_present")?;
+    let reversible = req_bool(&v, &root, &"reversible")?;
+    let action = req_str(&v, &root, &"action")?;
+    let environment = req_str(&v, &root, &"environment")?;
+    let service = req_str(&v, &root, &"service")?;
+    let runbook_id = req_str(&v, &root, &"runbook_id")?;
+    let runbook_version = req_str(&v, &root, &"runbook_version")?;
+    let runbook_digest = req_str(&v, &root, &"runbook_digest")?;
+    let approved_recoveries = req_int(&v, &root, &"approved_recoveries")?;
+    let has_failure_test = req_bool(&v, &root, &"has_failure_test")?;
+    let has_interruption_test = req_bool(&v, &root, &"has_interruption_test")?;
+    let has_compensation_test = req_bool(&v, &root, &"has_compensation_test")?;
+    let max_units = req_int(&v, &root, &"max_units")?;
+    let budget = req_int(&v, &root, &"budget")?;
+    return Ok(review_auto_permit(owner_present, reversible, &action, &environment, &service, &runbook_id, &runbook_version, &runbook_digest, approved_recoveries, has_failure_test, has_interruption_test, has_compensation_test, max_units, budget, now, expiry));
+  }
+  if kind == "authorize-auto" {
+    let permit_expiry = req_int(&v, &root, &"permit_expiry")?;
+    let stopped = req_bool(&v, &root, &"stopped")?;
+    let permit_active = req_bool(&v, &root, &"permit_active")?;
+    let revoked = req_bool(&v, &root, &"revoked")?;
+    let unexpected_fallback = req_bool(&v, &root, &"unexpected_fallback")?;
+    let permit_env = req_str(&v, &root, &"permit_env")?;
+    let plan_env = req_str(&v, &root, &"plan_env")?;
+    let permit_service = req_str(&v, &root, &"permit_service")?;
+    let plan_service = req_str(&v, &root, &"plan_service")?;
+    let granted_service = req_str(&v, &root, &"granted_service")?;
+    let permit_action = req_str(&v, &root, &"permit_action")?;
+    let plan_action = req_str(&v, &root, &"plan_action")?;
+    let permit_runbook_id = req_str(&v, &root, &"permit_runbook_id")?;
+    let plan_runbook_id = req_str(&v, &root, &"plan_runbook_id")?;
+    let permit_version = req_str(&v, &root, &"permit_version")?;
+    let plan_version = req_str(&v, &root, &"plan_version")?;
+    let permit_digest = req_str(&v, &root, &"permit_digest")?;
+    let plan_digest = req_str(&v, &root, &"plan_digest")?;
+    let units = req_int(&v, &root, &"units")?;
+    let permit_max_units = req_int(&v, &root, &"permit_max_units")?;
+    let grant_max_units = req_int(&v, &root, &"grant_max_units")?;
+    let used_budget = req_int(&v, &root, &"used_budget")?;
+    let max_budget = req_int(&v, &root, &"max_budget")?;
+    return Ok(authorize_auto(now, expiry, permit_expiry, stopped, permit_active, revoked, unexpected_fallback, &permit_env, &plan_env, &permit_service, &plan_service, &granted_service, &permit_action, &plan_action, &permit_runbook_id, &plan_runbook_id, &permit_version, &plan_version, &permit_digest, &plan_digest, units, permit_max_units, grant_max_units, used_budget, max_budget));
+  }
   if kind == "authorize" {
     let stopped = req_bool(&v, &root, &"stopped")?;
     let approved = req_str(&v, &root, &"approved")?;

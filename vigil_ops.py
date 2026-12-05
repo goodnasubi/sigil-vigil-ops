@@ -123,6 +123,54 @@ class Journal:
         )
         return any(json.loads(data)["plan"]["target"] == target for (data,) in rows)
 
+    def approved_recoveries(self, environment, target, action, runbook_id, runbook_version, runbook_digest):
+        rows = self.db.execute(
+            """SELECT a.plan_id, a.data FROM audit a
+               WHERE a.kind = 'approval'
+               AND EXISTS (
+                 SELECT 1 FROM audit r
+                 WHERE r.plan_id = a.plan_id AND r.kind = 'result'
+                 AND json_extract(r.data, '$.status') = 'recovered'
+               )
+               ORDER BY a.sequence"""
+        )
+        matched = []
+        for plan_id, data in rows:
+            plan = json.loads(data).get("plan", {})
+            if (plan.get("environment") == environment
+                    and plan.get("target") == target
+                    and plan.get("action") == action
+                    and plan.get("runbook_id") == runbook_id
+                    and plan.get("runbook_version") == runbook_version
+                    and plan.get("runbook_digest") == runbook_digest):
+                if plan_id not in matched:
+                    matched.append(plan_id)
+        return matched
+
+    def latest_permit(self, environment, target):
+        rows = self.db.execute(
+            "SELECT data FROM audit WHERE kind = 'auto_permit' ORDER BY sequence DESC"
+        )
+        for (data,) in rows:
+            permit = json.loads(data)
+            if permit.get("environment") == environment and permit.get("target") == target:
+                return permit
+        return None
+
+    def permit_by_id(self, permit_id):
+        return self.latest(permit_id, "auto_permit")
+
+    def permit_revocation(self, permit_id):
+        return self.latest(permit_id, "permit_revocation")
+
+    def permit_usage(self, permit_id):
+        row = self.db.execute(
+            """SELECT COUNT(*) FROM audit
+               WHERE kind = 'intent' AND json_extract(data, '$.permit_id') = ?""",
+            (permit_id,),
+        ).fetchone()
+        return row[0] if row else 0
+
 
 @contextmanager
 def locked_journal(path):
@@ -142,8 +190,20 @@ def inspect_plan(sigil, source, current=None):
         return None
     scope = source["scope"]
     expected = require(scope["expected_state"], str)
+    matched_rb = next(
+        (rb for rb in source["runbooks"]
+         if rb.get("version") == proposal["runbook_version"]
+         and rb.get("digest") == proposal["runbook_digest"]),
+        None,
+    )
+    if matched_rb is None:
+        raise ValueError("matched runbook not found")
+    reversible = matched_rb.get("reversible", matched_rb["action"] == "restart")
+    require(reversible, bool)
     plan = {
         **proposal,
+        "runbook_id": require(matched_rb["runbook_id"], str),
+        "reversible": reversible,
         "event_id": require(source["event"]["event_id"], str),
         "target": require(source["event"]["target"], str),
         "environment": require(scope["environment"], str),
@@ -155,6 +215,29 @@ def inspect_plan(sigil, source, current=None):
     if not expected or not 0 < plan["window"] < plan["verification_ttl"] <= 3600:
         raise ValueError("invalid recovery conditions")
     return plan
+
+
+def parse_test_records(path, environment, target, action, runbook_id, runbook_version, runbook_digest):
+    payload = read_json(path)
+    records = require(payload["records"], list)
+    found = set()
+    refs = []
+    for rec in records:
+        kind = require(rec["kind"], str)
+        ref = require(rec["ref"], str)
+        passed = require(rec["passed"], bool)
+        if not passed or not ref.strip():
+            continue
+        if (require(rec["environment"], str) == environment
+                and require(rec["target"], str) == target
+                and require(rec["action"], str) == action
+                and require(rec["runbook_id"], str) == runbook_id
+                and require(rec["runbook_version"], str) == runbook_version
+                and require(rec["runbook_digest"], str) == runbook_digest
+                and kind in ("failure", "interruption", "compensation")):
+            found.add(kind)
+            refs.append(dict(kind=kind, ref=ref))
+    return ("failure" in found, "interruption" in found, "compensation" in found, refs)
 
 
 def binding(plan, source):
@@ -215,6 +298,17 @@ def outcome(journal, plan_id, now, status, **details):
     return status
 
 
+def revoke_on_unexpected(journal, request, plan_id, now, status):
+    if request.get("authorization_mode") != "auto_permit" or status == "recovered":
+        return
+    permit_id = request["permit_id"]
+    if journal.permit_revocation(permit_id) is None:
+        journal.append(permit_id, "permit_revocation", now, dict(
+            permit_id=permit_id, owner="system", reason="unexpected_result",
+            result_status=status, plan_id=plan_id, requires_re_review=True,
+        ))
+
+
 def execute(args, sigil, journal, clock, real):
     plan_id = args.plan_id
     journal.append(plan_id, "attempt", clock(), {})
@@ -228,33 +322,77 @@ def execute(args, sigil, journal, clock, real):
         raise ValueError("intent belongs to a different destination")
     if request is None:
         approval = journal.latest(plan_id, "approval")
-        if approval is None:
-            journal.append(plan_id, "refusal", clock(), dict(status="approval_required"))
-            return "approval_required"
-
         source = plan_source(args, journal, real, plan_id)
         plan = inspect_plan(sigil, source)
         if not plan or (plan["environment"] == "isolated") != bool(real):
             journal.append(plan_id, "refusal", clock(), dict(status="destination_mismatch"))
             return "destination_mismatch"
-        live = inspect_plan(sigil, source, clock())
-        approved_plan = approval["plan"]
-        if live:
-            live["expires_at_sec"] = approved_plan["expires_at_sec"]
         grant = source["grant"]
-        status = sigil.decision(
-            kind="authorize", now=clock(), expiry=approved_plan["expires_at_sec"],
-            stopped=os.path.lexists(args.stop_file), approved=approval["binding"],
-            current=binding(plan, source) if plan == live and plan else "",
-            action=approved_plan["action"], environment=approved_plan["environment"],
-            service=approved_plan["target"], granted_service=require(grant["service"], str),
-            units=approved_plan["units"], limit=require(grant["max_units"], int),
-        )
-        if status != "authorized":
-            return outcome(journal, plan_id, clock(), status, handoff=True)
 
-        request = dict(request_id=fingerprint(approval), plan=approved_plan,
-                       principal="vigil-mock-executor", operator=approval["operator"])
+        if approval is not None:
+            live = inspect_plan(sigil, source, clock())
+            approved_plan = approval["plan"]
+            if live:
+                live["expires_at_sec"] = approved_plan["expires_at_sec"]
+            status = sigil.decision(
+                kind="authorize", now=clock(), expiry=approved_plan["expires_at_sec"],
+                stopped=os.path.lexists(args.stop_file), approved=approval["binding"],
+                current=binding(plan, source) if plan == live and plan else "",
+                action=approved_plan["action"], environment=approved_plan["environment"],
+                service=approved_plan["target"], granted_service=require(grant["service"], str),
+                units=approved_plan["units"], limit=require(grant["max_units"], int),
+            )
+            if status != "authorized":
+                return outcome(journal, plan_id, clock(), status, handoff=True)
+            active_plan = approved_plan
+            request = dict(request_id=fingerprint(approval), plan=approved_plan,
+                           principal="vigil-mock-executor", operator=approval["operator"],
+                           authorization_mode="approval")
+        else:
+            permit = journal.latest_permit(plan["environment"], plan["target"])
+            if permit is None:
+                journal.append(plan_id, "refusal", clock(), dict(status="approval_required"))
+                return "approval_required"
+            revocation = journal.permit_revocation(permit["permit_id"])
+            used_budget = journal.permit_usage(permit["permit_id"])
+            live = inspect_plan(sigil, source, clock())
+            if not live or live["plan_id"] != plan["plan_id"]:
+                return outcome(journal, plan_id, clock(), "conditions_changed",
+                               handoff=True, permit_id=permit["permit_id"])
+            status = sigil.decision(
+                kind="authorize-auto", now=clock(), expiry=plan["expires_at_sec"],
+                permit_expiry=permit["expires_at_sec"],
+                stopped=os.path.lexists(args.stop_file),
+                permit_active=True,
+                revoked=revocation is not None,
+                unexpected_fallback=bool(revocation and revocation.get("reason") == "unexpected_result"),
+                permit_env=permit["environment"], plan_env=plan["environment"],
+                permit_service=permit["target"], plan_service=plan["target"],
+                granted_service=require(grant["service"], str),
+                permit_action=permit["action"], plan_action=plan["action"],
+                permit_runbook_id=permit["runbook_id"], plan_runbook_id=plan["runbook_id"],
+                permit_version=permit["runbook_version"], plan_version=plan["runbook_version"],
+                permit_digest=permit["runbook_digest"], plan_digest=plan["runbook_digest"],
+                units=plan["units"], permit_max_units=permit["max_units"],
+                grant_max_units=require(grant["max_units"], int),
+                used_budget=used_budget, max_budget=permit["budget"],
+            )
+            if status != "authorized":
+                if status in ("version_changed", "scope_changed", "permission_denied") and revocation is None:
+                    journal.append(permit["permit_id"], "permit_revocation", clock(), dict(
+                        permit_id=permit["permit_id"], owner="system", reason=status,
+                        plan_id=plan_id, requires_re_review=True,
+                    ))
+                return outcome(journal, plan_id, clock(), status,
+                               handoff=True, permit_id=permit["permit_id"])
+            active_plan = plan
+            request = dict(
+                request_id=fingerprint([permit["permit_id"], plan_id, plan]),
+                plan=plan, principal="vigil-mock-auto-executor",
+                owner=permit["owner"], permit_id=permit["permit_id"],
+                authorization_mode="auto_permit", candidates=candidate_refs(source),
+            )
+
         if real:
             if journal.target_busy(real.target):
                 journal.append(plan_id, "refusal", clock(), dict(status="target_busy"))
@@ -281,7 +419,8 @@ def execute(args, sigil, journal, clock, real):
                            principal="vigil-orchestra-executor", deadline=clock() + 60)
         journal.append(plan_id, "intent", clock(), request)
         now = clock()
-        if now >= approved_plan["expires_at_sec"] or os.path.lexists(args.stop_file):
+        if now >= active_plan["expires_at_sec"] or os.path.lexists(args.stop_file):
+            revoke_on_unexpected(journal, request, plan_id, now, "dispatch_stopped")
             return outcome(journal, plan_id, now, "dispatch_stopped", handoff=True)
         if real:
             try:
@@ -292,7 +431,10 @@ def execute(args, sigil, journal, clock, real):
             destination.submit(request)
 
     if real:
-        return reconcile(journal, sigil, plan_id, request, real, clock)
+        status = reconcile(journal, sigil, plan_id, request, real, clock)
+        if status not in ("awaiting_run", "verifying"):
+            revoke_on_unexpected(journal, request, plan_id, clock(), status)
+        return status
 
     request_id = request["request_id"]
     receipt, completed = destination.lookup(request_id)
@@ -313,6 +455,7 @@ def execute(args, sigil, journal, clock, real):
     if status == "verifying":
         journal.append(plan_id, "verifying", clock(), details)
         return status
+    revoke_on_unexpected(journal, request, plan_id, clock(), status)
     return outcome(journal, plan_id, clock(), status, handoff=status != "recovered", **details)
 
 
@@ -489,6 +632,78 @@ def current_status(journal, plan_id, detection):
                 evidence=detection["evidence"], beacon=detection["beacon"], issue_draft=issue)
 
 
+def review_auto(args, sigil, journal, clock, real):
+    source = plan_source(args, journal, real, getattr(args, "plan_id", None))
+    plan = inspect_plan(sigil, source)
+    if not plan or (plan["environment"] == "isolated") != bool(real):
+        return dict(status="destination_mismatch")
+    now = clock()
+    expiry = now + require(args.ttl_sec, int)
+    track = journal.approved_recoveries(
+        plan["environment"], plan["target"], plan["action"],
+        plan["runbook_id"], plan["runbook_version"], plan["runbook_digest"],
+    )
+    has_fail, has_int, has_comp, refs = parse_test_records(
+        args.test_records, plan["environment"], plan["target"], plan["action"],
+        plan["runbook_id"], plan["runbook_version"], plan["runbook_digest"],
+    )
+    owner = require(args.owner, str).strip()
+    decision = sigil.decision(
+        kind="review-auto-permit", now=now, expiry=expiry,
+        owner_present=bool(owner), reversible=plan["reversible"],
+        action=plan["action"], environment=plan["environment"],
+        service=plan["target"], runbook_id=plan["runbook_id"],
+        runbook_version=plan["runbook_version"], runbook_digest=plan["runbook_digest"],
+        approved_recoveries=len(track), has_failure_test=has_fail,
+        has_interruption_test=has_int, has_compensation_test=has_comp,
+        max_units=plan["units"], budget=require(args.budget, int),
+    )
+    return dict(
+        status=decision, plan=plan, owner=owner, now=now, expires_at_sec=expiry,
+        budget=args.budget, approved_recoveries=len(track),
+        track_record_plan_ids=track, test_record_refs=refs,
+    )
+
+
+def grant_auto(args, sigil, journal, clock, real):
+    review = review_auto(args, sigil, journal, clock, real)
+    now = clock()
+    if review["status"] != "eligible":
+        journal.append(
+            review.get("plan", {}).get("plan_id", "auto-permit"),
+            "auto_permit_refusal", now,
+            dict(status=review["status"], owner=getattr(args, "owner", "")),
+        )
+        return dict(status=review["status"])
+    plan = review["plan"]
+    permit_body = dict(
+        owner=review["owner"], environment=plan["environment"], target=plan["target"],
+        action=plan["action"], runbook_id=plan["runbook_id"],
+        runbook_version=plan["runbook_version"], runbook_digest=plan["runbook_digest"],
+        max_units=plan["units"], budget=review["budget"],
+        issued_at_sec=review["now"], expires_at_sec=review["expires_at_sec"],
+        track_record_plan_ids=review["track_record_plan_ids"],
+        test_record_refs=review["test_record_refs"],
+    )
+    permit_id = "permit-" + fingerprint(permit_body)[:16]
+    permit = dict(permit_id=permit_id, **permit_body)
+    journal.append(permit_id, "auto_permit", now, permit)
+    return dict(status="permitted", permit_id=permit_id, permit=permit)
+
+
+def revoke_auto(args, journal, clock):
+    permit_id = require(args.permit_id, str).strip()
+    owner = require(args.owner, str).strip()
+    reason = require(args.reason, str).strip()
+    if not permit_id or not owner or not reason or journal.permit_by_id(permit_id) is None:
+        journal.append(permit_id or "auto-permit", "refusal", clock(), dict(status="revoke_refused"))
+        return dict(status="revoke_refused")
+    journal.append(permit_id, "permit_revocation", clock(), dict(
+        permit_id=permit_id, owner=owner, reason=reason, requires_re_review=True,
+    ))
+    return dict(status="revoked", permit_id=permit_id)
+
+
 def run(args, clock=lambda: int(time.time())):
     sigil = Sigil(args.sigil)
     config_path = getattr(args, "real_config", None)
@@ -512,6 +727,12 @@ def run(args, clock=lambda: int(time.time())):
             source = plan_source(args, journal, real, args.plan_id)
             plan = inspect_plan(sigil, source)
             return dict(status="planned", plan=plan, confirmation=binding(plan, source))
+        if args.command == "review-auto":
+            return review_auto(args, sigil, journal, clock, real)
+        if args.command == "grant-auto":
+            return grant_auto(args, sigil, journal, clock, real)
+        if args.command == "revoke-auto":
+            return revoke_auto(args, journal, clock)
         if args.command == "execute":
             try:
                 return dict(status=execute(args, sigil, journal, clock, real))
@@ -544,17 +765,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sigil", type=Path, required=True, help="compiled vigil.cli binary")
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("inspect", "approve", "execute", "serve", "status"):
+    for command in ("inspect", "approve", "execute", "serve", "status",
+                    "review-auto", "grant-auto", "revoke-auto"):
         sub = commands.add_parser(command)
         sub.add_argument("--database", type=Path)
-        if command != "status":
+        if command not in ("status", "revoke-auto"):
             sub.add_argument("--real-config", type=Path)
-        if command in ("inspect", "approve", "execute"):
+        if command in ("inspect", "approve", "execute", "review-auto", "grant-auto"):
             sub.add_argument("--input", type=Path)
             sub.add_argument("--plan-id")
         if command == "approve":
             sub.add_argument("--operator", required=True)
             sub.add_argument("--confirm", required=True)
+        if command in ("review-auto", "grant-auto"):
+            sub.add_argument("--test-records", type=Path, required=True)
+            sub.add_argument("--owner", required=True)
+            sub.add_argument("--budget", type=int, required=True)
+            sub.add_argument("--ttl-sec", type=int, required=True)
+        if command == "revoke-auto":
+            sub.add_argument("--permit-id", required=True)
+            sub.add_argument("--owner", required=True)
+            sub.add_argument("--reason", default="manual_revoke")
         if command == "execute":
             sub.add_argument("--destination", type=Path)
             sub.add_argument("--observations", type=Path)
@@ -571,8 +802,8 @@ def main():
             parser.error("inspect requires --input or --real-config")
     elif args.database is None:
         parser.error("--database is required")
-    if args.command in ("inspect", "approve", "execute"):
-        if (real or args.command != "inspect") and not args.plan_id:
+    if args.command in ("inspect", "approve", "execute", "review-auto", "grant-auto"):
+        if (real or args.command in ("approve", "execute")) and not args.plan_id:
             parser.error("--plan-id is required")
         if args.command == "execute" and not real and not (args.destination and args.observations):
             parser.error("mock execute requires --destination and --observations")
@@ -586,7 +817,7 @@ def main():
         print(encode(dict(status="boundary_error")))
         return 2
     print(encode(result))
-    return 0 if result["status"] in ("planned", "approved", "recovered", "ok") else 1
+    return 0 if result["status"] in ("planned", "approved", "recovered", "ok", "eligible", "permitted", "revoked") else 1
 
 
 if __name__ == "__main__":

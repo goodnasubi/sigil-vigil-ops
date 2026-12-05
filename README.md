@@ -94,3 +94,21 @@ ORCHESTRA_SOURCE=/path/to/sigil-orchestra python3 tests/stage3_isolated.py \
 ```
 
 一時 DB、空きループバックポート、試験用 Bearer を使います。対象の観測を隔離するため、Orchestra のポータル照会を実 Argus に転送し、Orchestra 自身が送るテレメトリは試験用リレーで受け取ります。heartbeat フィクスチャを 30 秒停止したあと、承認、Run と再照合、heartbeat の復帰と安定観測窓、Beacon の要約、Issue 案まで確認します。
+
+## 第4段の限定的な自動実行
+
+自動実行の許可は既定で空です。同じ版・操作・対象範囲での承認付き復旧実績と、失敗・中断・補償の試験記録を運用責任者が審査し、対象範囲・上限・予算・期限を明示した失効可能な許可を発行した場合だけ有効化します。
+
+```sh
+python3 vigil_ops.py --sigil /tmp/vigil-cli review-auto \
+  --database mock.sqlite --input proposal.json --test-records tests.json \
+  --owner ops-owner-1 --budget 2 --ttl-sec 60
+python3 vigil_ops.py --sigil /tmp/vigil-cli grant-auto \
+  --database mock.sqlite --input proposal.json --test-records tests.json \
+  --owner ops-owner-1 --budget 2 --ttl-sec 60
+python3 vigil_ops.py --sigil /tmp/vigil-cli revoke-auto \
+  --database mock.sqlite --permit-id "$permit_id" --owner ops-owner-1 --reason manual_revoke
+```
+
+失効、期限切れ、版やダイジェストの変更、対象範囲や操作上限の変更、予算超過、停止スイッチの有効化、監査への書き込み不能時は新たな依頼を止めます。想定外の結果（復旧以外の終端結果）や版・範囲・上限の変更が起きた場合は許可を自動で失効し、再審査まで承認付き実行へ戻します。
+
