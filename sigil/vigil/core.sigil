@@ -1,0 +1,432 @@
+// 障害時の復旧運用部品（sigil-vigil-ops / Mamoru）の純粋な核（ADR 0079 決定 1・2・8・9）。
+// 入出力・書き込み能力を持たず（effects none）、固定入力から原因候補・版付き計画・保留理由を再現する。
+
+module vigil.core
+  targets server
+  trust none
+
+pub struct Observation {
+  obs_id: String,
+  target: String,
+  kind: String,
+  key: String,
+  observed_at_sec: Int,
+  is_refutation: Bool,
+}
+
+pub struct DetectionEvent {
+  event_id: String,
+  target: String,
+  occurred_at_sec: Int,
+  now_sec: Int,
+  max_obs_age_sec: Int,
+  observations: List<Observation>,
+}
+
+pub struct CauseCandidate {
+  cause_class: String,
+  target: String,
+  supporting_obs_ids: List<String>,
+  refuting_obs_ids: List<String>,
+  missing_keys: List<String>,
+}
+
+pub struct RunbookSpec {
+  runbook_id: String,
+  version: String,
+  digest: String,
+  expected_digest: String,
+  cause_class: String,
+  target_selector: String,
+  required_obs_keys: List<String>,
+  excluded_obs_keys: List<String>,
+  action: String,
+  ttl_sec: Int,
+}
+
+pub struct VersionedPlan {
+  plan_id: String,
+  event_id: String,
+  target: String,
+  cause_class: String,
+  runbook_id: String,
+  runbook_version: String,
+  runbook_digest: String,
+  action: String,
+  expires_at_sec: Int,
+  evidence_obs_ids: List<String>,
+}
+
+pub enum HoldReason {
+  InsufficientObservation,
+  StaleObservation,
+  AmbiguousCandidate,
+  NoMatchingRunbook,
+  VersionMismatch,
+  Refuted,
+}
+
+pub enum ProposalOutcome {
+  Planned(VersionedPlan),
+  Held(HoldReason, List<CauseCandidate>),
+}
+
+pub fn new_observation(obs_id: String, target: String, kind: String, key: String, observed_at_sec: Int, is_refutation: Bool) -> Observation
+  intent "観測レコードを構築する"
+  requires none
+  ensures none
+  effects none
+{
+  return Observation { obs_id: obs_id, target: target, kind: kind, key: key, observed_at_sec: observed_at_sec, is_refutation: is_refutation };
+}
+
+pub fn new_detection_event(event_id: String, target: String, occurred_at_sec: Int, now_sec: Int, max_obs_age_sec: Int, observations: List<Observation>) -> DetectionEvent
+  intent "検知イベントを構築する"
+  requires none
+  ensures none
+  effects none
+{
+  return DetectionEvent { event_id: event_id, target: target, occurred_at_sec: occurred_at_sec, now_sec: now_sec, max_obs_age_sec: max_obs_age_sec, observations: observations };
+}
+
+pub fn new_cause_candidate(cause_class: String, target: String, supporting_obs_ids: List<String>, refuting_obs_ids: List<String>, missing_keys: List<String>) -> CauseCandidate
+  intent "原因候補を構築する"
+  requires none
+  ensures none
+  effects none
+{
+  return CauseCandidate { cause_class: cause_class, target: target, supporting_obs_ids: supporting_obs_ids, refuting_obs_ids: refuting_obs_ids, missing_keys: missing_keys };
+}
+
+pub fn new_runbook_spec(runbook_id: String, version: String, digest: String, expected_digest: String, cause_class: String, target_selector: String, required_obs_keys: List<String>, excluded_obs_keys: List<String>, action: String, ttl_sec: Int) -> RunbookSpec
+  intent "ランブック定義を構築する"
+  requires none
+  ensures none
+  effects none
+{
+  return RunbookSpec { runbook_id: runbook_id, version: version, digest: digest, expected_digest: expected_digest, cause_class: cause_class, target_selector: target_selector, required_obs_keys: required_obs_keys, excluded_obs_keys: excluded_obs_keys, action: action, ttl_sec: ttl_sec };
+}
+
+pub fn plan_id(p: &VersionedPlan) -> String
+  intent "版付き計画の ID を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return p.plan_id.clone();
+}
+
+pub fn plan_runbook_version(p: &VersionedPlan) -> String
+  intent "版付き計画のランブック版を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return p.runbook_version.clone();
+}
+
+pub fn plan_runbook_digest(p: &VersionedPlan) -> String
+  intent "版付き計画のランブックダイジェストを返す"
+  requires none
+  ensures none
+  effects none
+{
+  return p.runbook_digest.clone();
+}
+
+pub fn plan_action(p: &VersionedPlan) -> String
+  intent "版付き計画の操作名を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return p.action.clone();
+}
+
+pub fn plan_expires_at_sec(p: &VersionedPlan) -> Int
+  intent "版付き計画の有効期限（UNIX 秒）を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return p.expires_at_sec;
+}
+
+pub fn plan_evidence_len(p: &VersionedPlan) -> Int
+  intent "版付き計画の根拠観測 ID の件数を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return p.evidence_obs_ids.len();
+}
+
+pub fn hold_reason_code(r: &HoldReason) -> Int
+  intent "保留理由を試験用の番号へ変換する"
+  requires none
+  ensures result >= 1
+  effects none
+{
+  return match r {
+    HoldReason.InsufficientObservation => 1,
+    HoldReason.StaleObservation => 2,
+    HoldReason.AmbiguousCandidate => 3,
+    HoldReason.NoMatchingRunbook => 4,
+    HoldReason.VersionMismatch => 5,
+    HoldReason.Refuted => 6,
+  };
+}
+
+fn clone_string_list(xs: &List<String>) -> List<String>
+  intent "文字列一覧を複製する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < xs.len() {
+    match xs.get(i) {
+      Some(s) => {
+        out.push(s.clone());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn clone_candidates(xs: &List<CauseCandidate>) -> List<CauseCandidate>
+  intent "原因候補一覧を複製する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < xs.len() {
+    match xs.get(i) {
+      Some(c) => {
+        out.push(CauseCandidate { cause_class: c.cause_class.clone(), target: c.target.clone(), supporting_obs_ids: clone_string_list(&c.supporting_obs_ids), refuting_obs_ids: clone_string_list(&c.refuting_obs_ids), missing_keys: clone_string_list(&c.missing_keys) });
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn is_fresh(event: &DetectionEvent, obs: &Observation) -> Bool
+  intent "観測が判定時刻に対して鮮度上限内か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  if obs.observed_at_sec > event.now_sec {
+    return false;
+  }
+  let age = event.now_sec - obs.observed_at_sec;
+  return age <= event.max_obs_age_sec;
+}
+
+fn find_fresh_obs_for_key(event: &DetectionEvent, key: &String) -> Option<String>
+  intent "対象と一致し反証でない新鮮な観測 ID をキーで探す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < event.observations.len() {
+    match event.observations.get(i) {
+      Some(obs) => {
+        if obs.target.clone() == event.target.clone() && obs.key.clone() == key.clone() && !obs.is_refutation && is_fresh(&event, &obs) {
+          return Some(obs.obs_id.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn has_stale_obs_for_key(event: &DetectionEvent, key: &String) -> Bool
+  intent "対象と一致するキーの観測が存在するが期限切れか判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < event.observations.len() {
+    match event.observations.get(i) {
+      Some(obs) => {
+        if obs.target.clone() == event.target.clone() && obs.key.clone() == key.clone() && !obs.is_refutation && !is_fresh(&event, &obs) {
+          return true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn has_excluded_or_refuting_obs(event: &DetectionEvent, excluded_keys: &List<String>) -> Bool
+  intent "対象の反証観測またはランブック除外条件に該当する観測があるか判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < event.observations.len() {
+    match event.observations.get(i) {
+      Some(obs) => {
+        if obs.target.clone() == event.target.clone() {
+          if obs.is_refutation {
+            return true;
+          }
+          let mut j = 0;
+          while j < excluded_keys.len() {
+            match excluded_keys.get(j) {
+              Some(ek) => {
+                if obs.key.clone() == ek.clone() {
+                  return true;
+                }
+              }
+              None => {}
+            }
+            j = j + 1;
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+pub fn evaluate_proposal(event: &DetectionEvent, candidates: &List<CauseCandidate>, runbooks: &List<RunbookSpec>) -> ProposalOutcome
+  intent "固定入力から原因候補とランブックを機械照合し、版付き計画または保留理由を返す"
+  requires none
+  ensures none
+  effects none
+{
+  // 1. 対象に一致する有効な原因候補を抽出する
+  let mut matched_idx = 0 - 1;
+  let mut matched_count = 0;
+  let mut has_missing = false;
+  let mut has_refuted = false;
+  let mut i = 0;
+  while i < candidates.len() {
+    match candidates.get(i) {
+      Some(c) => {
+        if c.target.clone() == event.target.clone() {
+          if c.refuting_obs_ids.len() > 0 {
+            has_refuted = true;
+          } else if c.missing_keys.len() > 0 {
+            has_missing = true;
+          } else {
+            matched_idx = i;
+            matched_count = matched_count + 1;
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+
+  if matched_count > 1 {
+    return ProposalOutcome.Held(HoldReason.AmbiguousCandidate, clone_candidates(&candidates));
+  }
+  if matched_count == 0 {
+    if has_missing {
+      return ProposalOutcome.Held(HoldReason.InsufficientObservation, clone_candidates(&candidates));
+    }
+    if has_refuted {
+      return ProposalOutcome.Held(HoldReason.Refuted, clone_candidates(&candidates));
+    }
+    return ProposalOutcome.Held(HoldReason.NoMatchingRunbook, clone_candidates(&candidates));
+  }
+
+  let mut cand_cause_class = "";
+  match candidates.get(matched_idx) {
+    Some(c) => {
+      cand_cause_class = c.cause_class.clone();
+    }
+    None => {
+      return ProposalOutcome.Held(HoldReason.NoMatchingRunbook, clone_candidates(&candidates));
+    }
+  }
+
+  // 2. 原因分類と対象セレクターに一致するランブックを照合する
+  let mut rb_idx = 0 - 1;
+  let mut rb_count = 0;
+  let mut r = 0;
+  while r < runbooks.len() {
+    match runbooks.get(r) {
+      Some(rb) => {
+        if rb.cause_class.clone() == cand_cause_class.clone() && rb.target_selector.clone() == event.target.clone() {
+          rb_idx = r;
+          rb_count = rb_count + 1;
+        }
+      }
+      None => {}
+    }
+    r = r + 1;
+  }
+
+  if rb_count == 0 {
+    return ProposalOutcome.Held(HoldReason.NoMatchingRunbook, clone_candidates(&candidates));
+  }
+  if rb_count > 1 {
+    return ProposalOutcome.Held(HoldReason.AmbiguousCandidate, clone_candidates(&candidates));
+  }
+
+  match runbooks.get(rb_idx) {
+    Some(rb) => {
+      // 3. 版・内容ダイジェストの照合
+      if rb.digest.clone() != rb.expected_digest.clone() {
+        return ProposalOutcome.Held(HoldReason.VersionMismatch, clone_candidates(&candidates));
+      }
+
+      // 4. 除外条件・反証観測の照合
+      if has_excluded_or_refuting_obs(&event, &rb.excluded_obs_keys) {
+        return ProposalOutcome.Held(HoldReason.Refuted, clone_candidates(&candidates));
+      }
+
+      // 5. 必須観測の存在と鮮度を照合し、根拠観測 ID を収集する
+      let mut evidence = List.new();
+      let mut k = 0;
+      while k < rb.required_obs_keys.len() {
+        match rb.required_obs_keys.get(k) {
+          Some(req_key) => {
+            match find_fresh_obs_for_key(&event, &req_key) {
+              Some(obs_id) => {
+                evidence.push(obs_id);
+              }
+              None => {
+                if has_stale_obs_for_key(&event, &req_key) {
+                  return ProposalOutcome.Held(HoldReason.StaleObservation, clone_candidates(&candidates));
+                }
+                return ProposalOutcome.Held(HoldReason.InsufficientObservation, clone_candidates(&candidates));
+              }
+            }
+          }
+          None => {}
+        }
+        k = k + 1;
+      }
+
+      let plan_id_bytes = event.event_id.as_bytes().concat(&":".as_bytes()).concat(&rb.runbook_id.as_bytes()).concat(&"@".as_bytes()).concat(&rb.version.as_bytes());
+      let plan_id = plan_id_bytes.to_string_utf8().unwrap_or(event.event_id.clone());
+      let plan = VersionedPlan { plan_id: plan_id, event_id: event.event_id.clone(), target: event.target.clone(), cause_class: cand_cause_class.clone(), runbook_id: rb.runbook_id.clone(), runbook_version: rb.version.clone(), runbook_digest: rb.digest.clone(), action: rb.action.clone(), expires_at_sec: event.now_sec + rb.ttl_sec, evidence_obs_ids: evidence };
+      return ProposalOutcome.Planned(plan);
+    }
+    None => {
+      return ProposalOutcome.Held(HoldReason.NoMatchingRunbook, clone_candidates(&candidates));
+    }
+  }
+}

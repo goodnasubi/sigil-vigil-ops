@@ -1,0 +1,78 @@
+// 第 1 段（純粋核の骨格。ADR 0079 決定 8・9）の固定入力試験。
+// `run` は 0 か、最初に落ちた番号を返す。
+
+module vigiltest.coretest
+  targets server
+  trust none
+
+use vigil.core.ProposalOutcome;
+use vigil.core.evaluate_proposal;
+use vigil.core.new_cause_candidate;
+use vigil.core.new_detection_event;
+use vigil.core.new_observation;
+use vigil.core.new_runbook_spec;
+use vigil.core.plan_action;
+use vigil.core.plan_evidence_len;
+use vigil.core.plan_expires_at_sec;
+use vigil.core.plan_id;
+use vigil.core.plan_runbook_digest;
+use vigil.core.plan_runbook_version;
+
+fn test_fixed_input_planned() -> Int
+  intent "固定入力 1 件から一意の版付き計画が再現されることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut obs = List.new();
+  obs.push(new_observation("obs-cpu-001", "svc-api", "metric", "error_rate_high", 1700000090, false));
+
+  let event = new_detection_event("evt-001", "svc-api", 1700000080, 1700000100, 60, obs);
+
+  let mut sup = List.new();
+  sup.push("obs-cpu-001");
+  let mut candidates = List.new();
+  candidates.push(new_cause_candidate("process_hang", "svc-api", sup, List.new(), List.new()));
+
+  let mut req_keys = List.new();
+  req_keys.push("error_rate_high");
+  let mut runbooks = List.new();
+  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys, List.new(), "container.restart", 300));
+
+  let outcome = evaluate_proposal(&event, &candidates, &runbooks);
+  match outcome {
+    ProposalOutcome.Planned(plan) => {
+      if plan_id(&plan) != "evt-001:rb-restart-api@v1" {
+        return 10001;
+      }
+      if plan_runbook_version(&plan) != "v1" {
+        return 10002;
+      }
+      if plan_runbook_digest(&plan) != "sha256:abc123" {
+        return 10003;
+      }
+      if plan_action(&plan) != "container.restart" {
+        return 10004;
+      }
+      if plan_expires_at_sec(&plan) != 1700000400 {
+        return 10005;
+      }
+      if plan_evidence_len(&plan) != 1 {
+        return 10006;
+      }
+      return 0;
+    }
+    ProposalOutcome.Held(_, _) => {
+      return 10099;
+    }
+  }
+}
+
+pub fn run() -> Int
+  intent "第 1 段の固定入力試験を実行する"
+  requires none
+  ensures none
+  effects none
+{
+  return test_fixed_input_planned();
+}
