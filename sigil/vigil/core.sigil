@@ -153,6 +153,15 @@ pub fn plan_expires_at_sec(p: &VersionedPlan) -> Int
   return p.expires_at_sec;
 }
 
+pub fn plan_evidence_ids(p: &VersionedPlan) -> List<String>
+  intent "版付き計画の根拠観測 ID を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return clone_string_list(&p.evidence_obs_ids);
+}
+
 pub fn plan_evidence_len(p: &VersionedPlan) -> Int
   intent "版付き計画の根拠観測 ID の件数を返す"
   requires none

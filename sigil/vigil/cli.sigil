@@ -25,11 +25,14 @@ use vigil.core.new_detection_event;
 use vigil.core.new_observation;
 use vigil.core.new_runbook_spec;
 use vigil.core.plan_action;
+use vigil.core.plan_evidence_ids;
 use vigil.core.plan_evidence_len;
 use vigil.core.plan_expires_at_sec;
 use vigil.core.plan_id;
 use vigil.core.plan_runbook_digest;
 use vigil.core.plan_runbook_version;
+use vigil.execution.authorize;
+use vigil.execution.recovery;
 
 fn max_input_bytes() -> Int
   intent "提案 CLI の入力ファイル上限（64 KiB）"
@@ -470,7 +473,7 @@ fn append_json_string(buf: Bytes, s: &String) -> Bytes
   return out;
 }
 
-fn format_outcome(outcome: &ProposalOutcome) -> String
+fn format_outcome(outcome: &ProposalOutcome, include_evidence: Bool) -> String
   intent "判定結果を決定的な JSON 文字列へ整形する"
   requires none
   ensures none
@@ -490,6 +493,24 @@ fn format_outcome(outcome: &ProposalOutcome) -> String
       b = append_str(b, &int_to_string(plan_expires_at_sec(&plan)));
       b = append_str(b, &",\"evidence_count\":");
       b = append_str(b, &int_to_string(plan_evidence_len(&plan)));
+      if include_evidence {
+        b = append_str(b, &",\"evidence_ids\":[");
+        let ids = plan_evidence_ids(&plan);
+        let mut i = 0;
+        while i < ids.len() {
+          if i > 0 {
+            b = append_str(b, &",");
+          }
+          match ids.get(i) {
+            Some(id) => {
+              b = append_json_string(b, &id);
+            }
+            None => {}
+          }
+          i = i + 1;
+        }
+        b = append_str(b, &"]");
+      }
       b = append_str(b, &"}");
       return b.to_string_utf8().unwrap_or("");
     }
@@ -504,7 +525,7 @@ fn format_outcome(outcome: &ProposalOutcome) -> String
   }
 }
 
-pub fn propose_from_bytes(data: &Bytes) -> Result<String, String>
+fn proposal(data: &Bytes) -> Result<ProposalOutcome, String>
   intent "固定入力 JSON バイト列から純粋核 evaluate_proposal を呼び、提案 JSON を返す"
   requires none
   ensures none
@@ -522,7 +543,97 @@ pub fn propose_from_bytes(data: &Bytes) -> Result<String, String>
   let candidates = parse_candidates(&v, cands_idx)?;
   let runbooks = parse_runbooks(&v, rbs_idx)?;
   let outcome = evaluate_proposal(&event, &candidates, &runbooks);
-  return Ok(format_outcome(&outcome));
+  return Ok(outcome);
+}
+
+pub fn propose_from_bytes(data: &Bytes) -> Result<String, String>
+  intent "固定入力から既存の提案 JSON を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let outcome = proposal(&data)?;
+  return Ok(format_outcome(&outcome, false));
+}
+
+fn execution_decision(data: &Bytes) -> Result<String, String>
+  intent "型付きの模擬実行境界から承認または復旧判定を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let v = json.parse(&data).map_err(|e| "invalid json")?;
+  let root = object_fields(&v, v.root()).ok_or("root must be object")?;
+  let now = req_int(&v, &root, &"now")?;
+  let expiry = req_int(&v, &root, &"expiry")?;
+  let kind = req_str(&v, &root, &"kind")?;
+  if kind == "authorize" {
+    let stopped = req_bool(&v, &root, &"stopped")?;
+    let approved = req_str(&v, &root, &"approved")?;
+    let current = req_str(&v, &root, &"current")?;
+    let action = req_str(&v, &root, &"action")?;
+    let environment = req_str(&v, &root, &"environment")?;
+    let service = req_str(&v, &root, &"service")?;
+    let granted_service = req_str(&v, &root, &"granted_service")?;
+    let units = req_int(&v, &root, &"units")?;
+    let limit = req_int(&v, &root, &"limit")?;
+    return Ok(authorize(now, expiry, stopped, &approved, &current, &action, &environment, &service, &granted_service, units, limit));
+  }
+  if kind == "recovery" {
+    let completed = req_int(&v, &root, &"completed")?;
+    let receipt = req_str(&v, &root, &"receipt")?;
+    let window = req_int(&v, &root, &"window")?;
+    let target = req_str(&v, &root, &"target")?;
+    let observed_target = req_str(&v, &root, &"observed_target")?;
+    let sample_idx = child(&root, &"samples").ok_or("missing samples")?;
+    let samples = array_items(&v, sample_idx).ok_or("expected samples array")?;
+    let mut healthy = target == observed_target;
+    let mut first = 0;
+    let mut last = 0;
+    let mut count = 0;
+    let mut i = 0;
+    while i < samples.len() {
+      let idx = match samples.get(i) {
+        Some(n) => n + 0,
+        None => 0 - 1,
+      };
+      let sample = object_fields(&v, idx).ok_or("expected sample object")?;
+      let at = req_int(&v, &sample, &"at")?;
+      if at > completed {
+        if count == 0 {
+          first = at;
+        } else if at - last != 1 {
+          healthy = false;
+        }
+        let ref_id = req_str(&v, &sample, &"ref")?;
+        let indicator = req_bool(&v, &sample, &"indicator_recovered")?;
+        let user = req_bool(&v, &sample, &"user_healthy")?;
+        let impact = req_bool(&v, &sample, &"impact_ok")?;
+        healthy = healthy && ref_id != "" && indicator && user && impact;
+        last = at;
+        count = count + 1;
+      }
+      i = i + 1;
+    }
+    return Ok(recovery(now, expiry, completed, &receipt, first, last, count, window, healthy));
+  }
+  return Err("unknown execution decision");
+}
+
+fn dispatch_read_only(cmd: &String, data: &Bytes) -> Result<String, String>
+  intent "読み取り専用の提案と模擬実行判定を振り分ける"
+  requires none
+  ensures none
+  effects none
+{
+  if cmd.clone() == "execution-plan" {
+    let outcome = proposal(&data)?;
+    return Ok(format_outcome(&outcome, true));
+  }
+  if cmd.clone() == "execution-decision" {
+    return execution_decision(&data);
+  }
+  return propose_from_bytes(&data);
 }
 
 pub fn run(argv: &List<String>) -> Int
@@ -547,13 +658,14 @@ pub fn run(argv: &List<String>) -> Int
     Some(s) => s.clone(),
     None => "",
   };
-  if cmd != "propose" || flag != "--input" || path == "" {
+  if (cmd != "propose" && cmd != "execution-plan" && cmd != "execution-decision") || flag != "--input" || path == "" {
     console.err(&"usage: vigil-ops propose --input <file>");
     return 2;
   }
   match fs.read_bytes(&Path.new(&path), max_input_bytes()) {
     Ok(data) => {
-      match propose_from_bytes(&data) {
+      let decision = dispatch_read_only(&cmd, &data);
+      match decision {
         Ok(out) => {
           console.log(&out);
           return 0;

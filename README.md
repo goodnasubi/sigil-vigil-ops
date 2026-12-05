@@ -14,6 +14,32 @@
 
 自律の範囲は段階的に広げる。初期は「提案のみ → 人間の承認後に実行」とし、実績のあるランブックだけ自動実行を許可する。何を・いつ・なぜ実行したかは全件記録し、想定外の状態では安全側へ戻す。自動実行の権限範囲は ADR で明示する。
 
-## 状態
+## 第2段の模擬 CLI
 
-計画・リポジトリ作成済み（2026-11-23 に採用決定）。実装はこれからで、着手時は ADR 起草の段から始める。
+`SIGIL_COMMIT` の処理系、Linux の C コンパイラ、Python 3（標準ライブラリのみ）が必要です。提案 CLI と実行判定に同じ Sigil バイナリを使います。
+
+```sh
+sigil build --root sigil --raw-argv sigil/vigil/cli.sigil main -o /tmp/vigil-cli
+python3 vigil_ops.py --sigil /tmp/vigil-cli inspect --input proposal.json
+python3 vigil_ops.py --sigil /tmp/vigil-cli approve --input proposal.json \
+  --database mock.sqlite --plan-id 'event:restart@1' --operator operator-1 \
+  --confirm '<inspect が返した confirmation>'
+python3 vigil_ops.py --sigil /tmp/vigil-cli execute --input proposal.json \
+  --database mock.sqlite --plan-id 'event:restart@1' \
+  --destination destination.json --observations recovery.json --stop-file mock.stop
+```
+
+`proposal.json` は第1段の `event`、`candidates`、`runbooks` に以下のフィールドを加えたものです。時刻は UNIX 秒で、提案時刻と事前観測は実行時にも鮮度条件を満たす必要があります。詳細なフィクスチャは `tests/test_execution.py` にあります。
+
+- `scope` は例として `{"environment":"mock","expected_state":"down","units":1,"window_sec":2,"verification_ttl_sec":10}`。現段階の専用主体は `restart` を対象サービスに 1 回だけ依頼できます。
+- `grant` は例として `{"service":"api","max_units":1}`。承認後の対象・観測・ランブック・権限の変更は再照合で拒否します。
+- `destination.json` は模擬依頼先の現在状態と応答を表します。例は `{"target":"api","state":"down","receipt":"completed"}`。状態が計画の期待値と異なる場合、依頼先は拒否します。
+- `recovery.json` は独立した模擬観測系の出力です。`target` と `samples` を持ち、各サンプルに `at`（UNIX 秒）、`ref`（観測参照）、`indicator_recovered`、`user_healthy`、`impact_ok` を含めます。完了後の連続した秒のサンプルが安定観測窓を満たし、最後のサンプルが判定時刻から 1 秒以内であれば復旧と判定します。
+
+`verifying` が返ったら、安定観測窓に相当する新しいサンプルを用意して同じ `execute` を再度呼びます。依頼 ID は監査 DB に保持され、再呼び出し時は既存の応答のみ照合します。依頼の状態が不明、部分成功、観測の欠落や悪化、検証期限超過の場合は手動移管を記録します。この模擬操作のランブックは停止のみを定義しています。
+
+模擬運用では、運用者が管理するローカルのディレクトリに DB と入力を置き、全呼び出しで同じ DB と停止ファイルのパスを使います。運用者 ID と模擬権限はこのローカル境界の入力です。停止ファイルが存在する間は新規依頼を止めます。SQLite の `audit` テーブルに、承認、試行、永続化した意図、応答、観測、移管理由を追記します。観測参照の値には生ログや秘密を入れないでください。
+
+```sh
+VIGIL_SIGIL=/tmp/vigil-cli python3 -m unittest discover -s tests -v
+```
