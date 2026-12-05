@@ -1,0 +1,54 @@
+module vigil.execution
+  targets server
+  trust none
+
+pub fn authorize(now: Int, expiry: Int, stopped: Bool, approved: &String, current: &String, action: &String, environment: &String, service: &String, granted_service: &String, units: Int, limit: Int) -> String
+  intent "承認、現在の条件、専用主体の操作と影響上限を照合する"
+  requires none
+  ensures none
+  effects none
+{
+  if stopped {
+    return "stop_switch";
+  }
+  if now >= expiry {
+    return "expired";
+  }
+  if approved.clone() == "" || approved.clone() != current.clone() {
+    return "conditions_changed";
+  }
+  if environment.clone() != "mock" || service.clone() == "" || service.clone() != granted_service.clone() || action.clone() != "restart" || units != 1 || limit != 1 {
+    return "permission_denied";
+  }
+  return "authorized";
+}
+
+pub fn recovery(now: Int, expiry: Int, completed: Int, receipt: &String, first: Int, last: Int, count: Int, window: Int, healthy: Bool) -> String
+  intent "依頼の状態と独立した安定観測窓から復旧または手動移管を判定する"
+  requires none
+  ensures none
+  effects none
+{
+  if receipt.clone() != "completed" {
+    if receipt.clone() == "partial" {
+      return "partial_success";
+    }
+    if receipt.clone() == "rejected" {
+      return "request_rejected";
+    }
+    return "unknown_state";
+  }
+  if now >= expiry {
+    return "verification_expired";
+  }
+  if count > 0 && (!healthy || last > now) {
+    return "verification_failed";
+  }
+  if now >= completed && now - completed < window {
+    return "verifying";
+  }
+  if !healthy || window <= 0 || count < window || completed >= first || first > last || last > now || now - last > 1 || last - first != count - 1 {
+    return "verification_failed";
+  }
+  return "recovered";
+}
