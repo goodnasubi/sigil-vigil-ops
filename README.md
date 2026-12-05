@@ -112,3 +112,26 @@ python3 vigil_ops.py --sigil /tmp/vigil-cli revoke-auto \
 
 失効、期限切れ、版やダイジェストの変更、対象範囲や操作上限の変更、予算超過、停止スイッチの有効化、監査への書き込み不能時は新たな依頼を止めます。想定外の結果（復旧以外の終端結果）や版・範囲・上限の変更が起きた場合は許可を自動で失効し、再審査まで承認付き実行へ戻します。
 
+## 第5段の平時最適化提案
+
+既存の Sigil CLI をビルドし、運用者が管理するポリシーと読み取り側で収集した観測を、対象ごとに 1 つの JSON ファイルへまとめます。
+
+```sh
+sigil build --root sigil --raw-argv sigil/vigil/cli.sigil main -o /tmp/vigil-cli
+/tmp/vigil-cli optimize --input optimization.json
+```
+
+| キー | 必須フィールド |
+| --- | --- |
+| `policy` | `min_window_sec`（最短観測期間）、`max_age_sec`（観測末尾とスナップショットの鮮度上限）、`min_slo_margin_bps`（正の SLO 余裕の下限）、`ttl_sec`（提案の有効期間の上限） |
+| `candidate` | `target`、`current_units`、`proposed_units`、`monthly_savings_minor`（通貨の最小単位での月間節約見込み）、`currency`、`estimate_ref`、`impact`、`rollback` |
+| `snapshot` | `target`、`at_sec`、`state`、`state_ref`、`assessed_proposed_units`、`dependencies_ok`、`dependency_ref`、`redundancy_ok`、`redundancy_ref` |
+| `usage` | 区間の配列。各区間に `target`、`start_sec`、`end_sec`、`ref_id`、`allocated_units`、`peak_used_units`、`slo_margin_bps`、`includes_load_peak`、`includes_scheduled_work` |
+
+時刻は UNIX 秒、比率は整数のベーシスポイント（100 bps = 1 パーセントポイント）、割当と利用量は同じ整数単位です。時刻の照合には実行環境の時計を使います。区間は開始を含み終了を含まない昇順の連続区間とし、区間全体の最大利用量と最低 SLO 余裕を集約します。対象の負荷ピークと定期処理の実績が観測窓に含まれるように最短期間を設定してください。それぞれの実績を確認できた区間で対応する真偽値を `true` にします。観測元に欠測がある区間は集約せず、CLI が観測窓の欠落として判定できるようにします。
+
+観測末尾以降のスナップショットで、正常稼働を `state: "healthy"` とし、予定する割当に変更した後も依存先への影響が許容範囲内で冗長性を維持できる場合に限り、対応する真偽値を `true` にします。各参照には観測や評価を追跡できる ID を入れます。観測ファイルの供給元とポリシーの管理は運用者が担います。
+
+全区間で利用量がゼロなら `proposed_units: 0` に対して `stop_unused` を提案します。正の割当への縮小では、全区間で現在の割当が継続し、最大利用量が縮小後の割当を下回る場合に `reduce_allocation` を提案します。結果の JSON には根拠の参照、観測期間、最大利用量、最低 SLO 余裕、節約見込み、影響、戻し方、有効期限を含めます。有効期限は提案の TTL と観測の鮮度期限の早い方です。
+
+観測条件を満たさない場合は `status: "held"` と理由を出力し、提案と保留はいずれも終了コード 0 です。構文不正は 1、引数・読み込みエラーは 2 です。CLI はファイルと時計を読み、結果を標準出力へ返します。提案の採用は通常の変更管理で扱います。
