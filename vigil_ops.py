@@ -383,8 +383,10 @@ def execute(args, sigil, journal, clock, real):
                 grant_max_units=require(grant["max_units"], int),
                 used_budget=used_budget, max_budget=permit["budget"],
             )
+            if status == "authorized" and not plan["reversible"]:
+                status = "operation_not_allowed"
             if status != "authorized":
-                if status in ("version_changed", "scope_changed", "permission_denied") and revocation is None:
+                if status in ("version_changed", "scope_changed", "permission_denied", "operation_not_allowed") and revocation is None:
                     journal.append(permit["permit_id"], "permit_revocation", clock(), dict(
                         permit_id=permit["permit_id"], owner="system", reason=status,
                         plan_id=plan_id, requires_re_review=True,
