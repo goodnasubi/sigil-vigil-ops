@@ -296,6 +296,9 @@ fn parse_runbooks(v: &JsonValue, idx: Int) -> Result<List<RunbookSpec>, String>
     let excluded_obs_keys = req_str_list(&v, &fields, &"excluded_obs_keys")?;
     let action = req_str(&v, &fields, &"action")?;
     let ttl_sec = req_int(&v, &fields, &"ttl_sec")?;
+    if ttl_sec <= 0 {
+      return Err("ttl_sec must be positive");
+    }
     out.push(new_runbook_spec(runbook_id, version, digest, expected_digest, cause_class, target_selector, required_obs_keys, excluded_obs_keys, action, ttl_sec));
     i = i + 1;
   }
@@ -315,6 +318,7 @@ fn hold_reason_name(r: &HoldReason) -> String
     HoldReason.NoMatchingRunbook => "no_matching_runbook",
     HoldReason.VersionMismatch => "version_mismatch",
     HoldReason.Refuted => "refuted",
+    HoldReason.InvalidRunbook => "invalid_runbook",
   };
 }
 

@@ -74,13 +74,30 @@ pub fn run() -> Int
       }
       // 出力 JSON が正当な JSON として再解析できること（往復確認）
       let out_bytes = out.as_bytes();
-      return match json.parse(&out_bytes) {
-        Ok(_) => 0,
-        Err(_) => 20402,
-      };
+      match json.parse(&out_bytes) {
+        Ok(_) => {}
+        Err(_) => {
+          return 20402;
+        }
+      }
     }
     Err(_) => {
       return 20499;
     }
   }
+
+  // ttl_sec == 0 および ttl_sec < 0 は CLI パーサーで拒否されること
+  let ttl_zero_in = "{\"event\":{\"event_id\":\"evt-005\",\"target\":\"svc-api\",\"occurred_at_sec\":1700000080,\"now_sec\":1700000100,\"max_obs_age_sec\":60,\"observations\":[{\"obs_id\":\"obs-cpu-001\",\"target\":\"svc-api\",\"kind\":\"metric\",\"key\":\"error_rate_high\",\"observed_at_sec\":1700000090,\"is_refutation\":false}]},\"candidates\":[{\"cause_class\":\"process_hang\",\"target\":\"svc-api\",\"supporting_obs_ids\":[\"obs-cpu-001\"],\"refuting_obs_ids\":[],\"missing_keys\":[]}],\"runbooks\":[{\"runbook_id\":\"rb-restart-api\",\"version\":\"v1\",\"digest\":\"sha256:abc123\",\"expected_digest\":\"sha256:abc123\",\"cause_class\":\"process_hang\",\"target_selector\":\"svc-api\",\"required_obs_keys\":[\"error_rate_high\"],\"excluded_obs_keys\":[],\"action\":\"container.restart\",\"ttl_sec\":0}]}".as_bytes();
+  match propose_from_bytes(&ttl_zero_in) {
+    Ok(_) => {
+      return 20501;
+    }
+    Err(_) => {}
+  }
+
+  let ttl_neg_in = "{\"event\":{\"event_id\":\"evt-006\",\"target\":\"svc-api\",\"occurred_at_sec\":1700000080,\"now_sec\":1700000100,\"max_obs_age_sec\":60,\"observations\":[{\"obs_id\":\"obs-cpu-001\",\"target\":\"svc-api\",\"kind\":\"metric\",\"key\":\"error_rate_high\",\"observed_at_sec\":1700000090,\"is_refutation\":false}]},\"candidates\":[{\"cause_class\":\"process_hang\",\"target\":\"svc-api\",\"supporting_obs_ids\":[\"obs-cpu-001\"],\"refuting_obs_ids\":[],\"missing_keys\":[]}],\"runbooks\":[{\"runbook_id\":\"rb-restart-api\",\"version\":\"v1\",\"digest\":\"sha256:abc123\",\"expected_digest\":\"sha256:abc123\",\"cause_class\":\"process_hang\",\"target_selector\":\"svc-api\",\"required_obs_keys\":[\"error_rate_high\"],\"excluded_obs_keys\":[],\"action\":\"container.restart\",\"ttl_sec\":-10}]}".as_bytes();
+  return match propose_from_bytes(&ttl_neg_in) {
+    Ok(_) => 20502,
+    Err(_) => 0,
+  };
 }

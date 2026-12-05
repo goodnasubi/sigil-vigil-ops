@@ -64,6 +64,7 @@ pub enum HoldReason {
   NoMatchingRunbook,
   VersionMismatch,
   Refuted,
+  InvalidRunbook,
 }
 
 pub enum ProposalOutcome {
@@ -174,6 +175,7 @@ pub fn hold_reason_code(r: &HoldReason) -> Int
     HoldReason.NoMatchingRunbook => 4,
     HoldReason.VersionMismatch => 5,
     HoldReason.Refuted => 6,
+    HoldReason.InvalidRunbook => 7,
   };
 }
 
@@ -418,6 +420,11 @@ pub fn evaluate_proposal(event: &DetectionEvent, candidates: &List<CauseCandidat
           None => {}
         }
         k = k + 1;
+      }
+
+      // 6. ランブックの有効期限（ttl_sec）が正であることを検証する
+      if rb.ttl_sec <= 0 {
+        return ProposalOutcome.Held(HoldReason.InvalidRunbook, clone_candidates(&candidates));
       }
 
       let plan_id_bytes = event.event_id.as_bytes().concat(&":".as_bytes()).concat(&rb.runbook_id.as_bytes()).concat(&"@".as_bytes()).concat(&rb.version.as_bytes());

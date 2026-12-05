@@ -209,8 +209,59 @@ fn test_version_mismatch() -> Int
   }
 }
 
+fn test_non_positive_ttl() -> Int
+  intent "ttl_sec が 0 または負のランブックで計画を発行せず InvalidRunbook で保留されることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut obs = List.new();
+  obs.push(new_observation("obs-cpu-001", "svc-api", "metric", "error_rate_high", 1700000090, false));
+  let event = new_detection_event("evt-005", "svc-api", 1700000080, 1700000100, 60, obs);
+
+  let mut sup = List.new();
+  sup.push("obs-cpu-001");
+  let mut candidates = List.new();
+  candidates.push(new_cause_candidate("process_hang", "svc-api", sup, List.new(), List.new()));
+
+  // ケース A: ttl_sec == 0
+  let mut req_keys_zero = List.new();
+  req_keys_zero.push("error_rate_high");
+  let mut rbs_zero = List.new();
+  rbs_zero.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys_zero, List.new(), "container.restart", 0));
+
+  match evaluate_proposal(&event, &candidates, &rbs_zero) {
+    ProposalOutcome.Planned(_) => {
+      return 10401;
+    }
+    ProposalOutcome.Held(reason, _) => {
+      if hold_reason_code(&reason) != 7 {
+        return 10402;
+      }
+    }
+  }
+
+  // ケース B: ttl_sec < 0
+  let mut req_keys_neg = List.new();
+  req_keys_neg.push("error_rate_high");
+  let mut rbs_neg = List.new();
+  rbs_neg.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys_neg, List.new(), "container.restart", 0 - 10));
+
+  match evaluate_proposal(&event, &candidates, &rbs_neg) {
+    ProposalOutcome.Planned(_) => {
+      return 10403;
+    }
+    ProposalOutcome.Held(reason, _) => {
+      if hold_reason_code(&reason) != 7 {
+        return 10404;
+      }
+      return 0;
+    }
+  }
+}
+
 pub fn run() -> Int
-  intent "第 1 段の純粋核試験（正常・観測不足・競合・版不一致）を実行する"
+  intent "第 1 段の純粋核試験（正常・観測不足・競合・版不一致・非正 TTL）を実行する"
   requires none
   ensures none
   effects none
@@ -227,5 +278,9 @@ pub fn run() -> Int
   if r3 != 0 {
     return r3;
   }
-  return test_version_mismatch();
+  let r4 = test_version_mismatch();
+  if r4 != 0 {
+    return r4;
+  }
+  return test_non_positive_ttl();
 }
