@@ -1,0 +1,39 @@
+// 第 1 段（提案 CLI 入口。ADR 0079 決定 8・9）の固定入力通し試験。
+// `run` は 0 か、最初に落ちた番号を返す。
+
+module vigiltest.clitest
+  targets server
+  trust none
+
+use vigil.cli.propose_from_bytes;
+
+fn sample_input_json() -> Bytes
+  intent "固定入力 1 件の提案用 JSON"
+  requires none
+  ensures none
+  effects none
+{
+  let s = "{\"event\":{\"event_id\":\"evt-001\",\"target\":\"svc-api\",\"occurred_at_sec\":1700000080,\"now_sec\":1700000100,\"max_obs_age_sec\":60,\"observations\":[{\"obs_id\":\"obs-cpu-001\",\"target\":\"svc-api\",\"kind\":\"metric\",\"key\":\"error_rate_high\",\"observed_at_sec\":1700000090,\"is_refutation\":false}]},\"candidates\":[{\"cause_class\":\"process_hang\",\"target\":\"svc-api\",\"supporting_obs_ids\":[\"obs-cpu-001\"],\"refuting_obs_ids\":[],\"missing_keys\":[]}],\"runbooks\":[{\"runbook_id\":\"rb-restart-api\",\"version\":\"v1\",\"digest\":\"sha256:abc123\",\"expected_digest\":\"sha256:abc123\",\"cause_class\":\"process_hang\",\"target_selector\":\"svc-api\",\"required_obs_keys\":[\"error_rate_high\"],\"excluded_obs_keys\":[],\"action\":\"container.restart\",\"ttl_sec\":300}]}";
+  return s.as_bytes();
+}
+
+pub fn run() -> Int
+  intent "固定入力 1 件を CLI の提案処理へ通し、版付き計画の JSON 出力を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let input = sample_input_json();
+  let expected = "{\"status\":\"planned\",\"plan_id\":\"evt-001:rb-restart-api@v1\",\"runbook_version\":\"v1\",\"runbook_digest\":\"sha256:abc123\",\"action\":\"container.restart\",\"expires_at_sec\":1700000400,\"evidence_count\":1}";
+  match propose_from_bytes(&input) {
+    Ok(out) => {
+      if out != expected {
+        return 20001;
+      }
+      return 0;
+    }
+    Err(_) => {
+      return 20099;
+    }
+  }
+}
