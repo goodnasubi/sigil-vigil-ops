@@ -399,6 +399,73 @@ fn int_to_string(n: Int) -> String
   return b.to_string_utf8().unwrap_or("0");
 }
 
+fn hex_digit_byte(n: Int) -> Int
+  intent "0〜15 の値を小文字 16 進 ASCII バイトへ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if n < 10 {
+    return 48 + n;
+  }
+  return 87 + n;
+}
+
+fn append_json_string(buf: Bytes, s: &String) -> Bytes
+  intent "文字列を RFC 8259 準拠の JSON 文字列リテラルとしてエスケープして追記する"
+  requires none
+  ensures none
+  effects none
+{
+  let src = s.as_bytes();
+  let n = src.byte_len();
+  let mut out = Bytes.new();
+  let mut k = 0;
+  while k < buf.byte_len() {
+    out.push(buf.get(k).unwrap_or(0));
+    k = k + 1;
+  }
+  out.push(34);
+  let mut i = 0;
+  while i < n {
+    let c = src.get(i).unwrap_or(0);
+    if c == 34 {
+      out.push(92);
+      out.push(34);
+    } else if c == 92 {
+      out.push(92);
+      out.push(92);
+    } else if c == 8 {
+      out.push(92);
+      out.push(98);
+    } else if c == 12 {
+      out.push(92);
+      out.push(102);
+    } else if c == 10 {
+      out.push(92);
+      out.push(110);
+    } else if c == 13 {
+      out.push(92);
+      out.push(114);
+    } else if c == 9 {
+      out.push(92);
+      out.push(116);
+    } else if c < 32 {
+      out.push(92);
+      out.push(117);
+      out.push(48);
+      out.push(48);
+      out.push(hex_digit_byte(c / 16));
+      out.push(hex_digit_byte(c % 16));
+    } else {
+      out.push(c);
+    }
+    i = i + 1;
+  }
+  out.push(34);
+  return out;
+}
+
 fn format_outcome(outcome: &ProposalOutcome) -> String
   intent "判定結果を決定的な JSON 文字列へ整形する"
   requires none
@@ -407,15 +474,15 @@ fn format_outcome(outcome: &ProposalOutcome) -> String
 {
   match outcome {
     ProposalOutcome.Planned(plan) => {
-      let mut b = "{\"status\":\"planned\",\"plan_id\":\"".as_bytes();
-      b = append_str(b, &plan_id(&plan));
-      b = append_str(b, &"\",\"runbook_version\":\"");
-      b = append_str(b, &plan_runbook_version(&plan));
-      b = append_str(b, &"\",\"runbook_digest\":\"");
-      b = append_str(b, &plan_runbook_digest(&plan));
-      b = append_str(b, &"\",\"action\":\"");
-      b = append_str(b, &plan_action(&plan));
-      b = append_str(b, &"\",\"expires_at_sec\":");
+      let mut b = "{\"status\":\"planned\",\"plan_id\":".as_bytes();
+      b = append_json_string(b, &plan_id(&plan));
+      b = append_str(b, &",\"runbook_version\":");
+      b = append_json_string(b, &plan_runbook_version(&plan));
+      b = append_str(b, &",\"runbook_digest\":");
+      b = append_json_string(b, &plan_runbook_digest(&plan));
+      b = append_str(b, &",\"action\":");
+      b = append_json_string(b, &plan_action(&plan));
+      b = append_str(b, &",\"expires_at_sec\":");
       b = append_str(b, &int_to_string(plan_expires_at_sec(&plan)));
       b = append_str(b, &",\"evidence_count\":");
       b = append_str(b, &int_to_string(plan_evidence_len(&plan)));
@@ -423,9 +490,9 @@ fn format_outcome(outcome: &ProposalOutcome) -> String
       return b.to_string_utf8().unwrap_or("");
     }
     ProposalOutcome.Held(reason, cands) => {
-      let mut b = "{\"status\":\"held\",\"reason\":\"".as_bytes();
-      b = append_str(b, &hold_reason_name(&reason));
-      b = append_str(b, &"\",\"candidate_count\":");
+      let mut b = "{\"status\":\"held\",\"reason\":".as_bytes();
+      b = append_json_string(b, &hold_reason_name(&reason));
+      b = append_str(b, &",\"candidate_count\":");
       b = append_str(b, &int_to_string(cands.len()));
       b = append_str(b, &"}");
       return b.to_string_utf8().unwrap_or("");

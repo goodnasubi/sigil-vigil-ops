@@ -59,5 +59,28 @@ pub fn run() -> Int
 
   let ver_in = "{\"event\":{\"event_id\":\"evt-004\",\"target\":\"svc-api\",\"occurred_at_sec\":1700000080,\"now_sec\":1700000100,\"max_obs_age_sec\":60,\"observations\":[{\"obs_id\":\"obs-cpu-001\",\"target\":\"svc-api\",\"kind\":\"metric\",\"key\":\"error_rate_high\",\"observed_at_sec\":1700000090,\"is_refutation\":false}]},\"candidates\":[{\"cause_class\":\"process_hang\",\"target\":\"svc-api\",\"supporting_obs_ids\":[\"obs-cpu-001\"],\"refuting_obs_ids\":[],\"missing_keys\":[]}],\"runbooks\":[{\"runbook_id\":\"rb-restart-api\",\"version\":\"v1\",\"digest\":\"sha256:tampered\",\"expected_digest\":\"sha256:abc123\",\"cause_class\":\"process_hang\",\"target_selector\":\"svc-api\",\"required_obs_keys\":[\"error_rate_high\"],\"excluded_obs_keys\":[],\"action\":\"container.restart\",\"ttl_sec\":300}]}".as_bytes();
   let ver_exp = "{\"status\":\"held\",\"reason\":\"version_mismatch\",\"candidate_count\":1}";
-  return check_case(&ver_in, &ver_exp, 20301, 20399);
+  let r4 = check_case(&ver_in, &ver_exp, 20301, 20399);
+  if r4 != 0 {
+    return r4;
+  }
+
+  // エスケープ文字（引用符・バックスラッシュ・制御文字）を含む入力の往復試験
+  let esc_in = "{\"event\":{\"event_id\":\"evt\\\"1\\\\a\\nb\\u0001\",\"target\":\"svc-api\",\"occurred_at_sec\":1700000080,\"now_sec\":1700000100,\"max_obs_age_sec\":60,\"observations\":[{\"obs_id\":\"obs-cpu-001\",\"target\":\"svc-api\",\"kind\":\"metric\",\"key\":\"error_rate_high\",\"observed_at_sec\":1700000090,\"is_refutation\":false}]},\"candidates\":[{\"cause_class\":\"process_hang\",\"target\":\"svc-api\",\"supporting_obs_ids\":[\"obs-cpu-001\"],\"refuting_obs_ids\":[],\"missing_keys\":[]}],\"runbooks\":[{\"runbook_id\":\"rb\\\"1\",\"version\":\"v1\\t\\\\x\",\"digest\":\"sha256:a\\\"b\",\"expected_digest\":\"sha256:a\\\"b\",\"cause_class\":\"process_hang\",\"target_selector\":\"svc-api\",\"required_obs_keys\":[\"error_rate_high\"],\"excluded_obs_keys\":[],\"action\":\"act\\n\\\"\\\\\\u0007\",\"ttl_sec\":300}]}".as_bytes();
+  let esc_exp = "{\"status\":\"planned\",\"plan_id\":\"evt\\\"1\\\\a\\nb\\u0001:rb\\\"1@v1\\t\\\\x\",\"runbook_version\":\"v1\\t\\\\x\",\"runbook_digest\":\"sha256:a\\\"b\",\"action\":\"act\\n\\\"\\\\\\u0007\",\"expires_at_sec\":1700000400,\"evidence_count\":1}";
+  match propose_from_bytes(&esc_in) {
+    Ok(out) => {
+      if out != esc_exp {
+        return 20401;
+      }
+      // 出力 JSON が正当な JSON として再解析できること（往復確認）
+      let out_bytes = out.as_bytes();
+      return match json.parse(&out_bytes) {
+        Ok(_) => 0,
+        Err(_) => 20402,
+      };
+    }
+    Err(_) => {
+      return 20499;
+    }
+  }
 }
