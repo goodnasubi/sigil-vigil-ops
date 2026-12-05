@@ -293,8 +293,29 @@ def observe(path):
     return require(observation["target"], str), samples
 
 
-def outcome(journal, plan_id, now, status, **details):
-    journal.append(plan_id, "result", now, dict(status=status, **details))
+def outcome(journal, plan_id, now, status, request=None, **details):
+    result_data = encode(dict(status=status, **details))
+    revocation = None
+    if request and request.get("authorization_mode") == "auto_permit" and status != "recovered":
+        permit_id = request["permit_id"]
+        if journal.permit_revocation(permit_id) is None:
+            revocation = (
+                permit_id, "permit_revocation", now,
+                encode(dict(
+                    permit_id=permit_id, owner="system", reason="unexpected_result",
+                    result_status=status, plan_id=plan_id, requires_re_review=True,
+                )),
+            )
+    with journal.db:
+        journal.db.execute(
+            "INSERT INTO audit(plan_id, kind, timestamp, data) VALUES (?, ?, ?, ?)",
+            (plan_id, "result", now, result_data),
+        )
+        if revocation is not None:
+            journal.db.execute(
+                "INSERT INTO audit(plan_id, kind, timestamp, data) VALUES (?, ?, ?, ?)",
+                revocation,
+            )
     return status
 
 
@@ -312,11 +333,13 @@ def revoke_on_unexpected(journal, request, plan_id, now, status):
 def execute(args, sigil, journal, clock, real):
     plan_id = args.plan_id
     journal.append(plan_id, "attempt", clock(), {})
+    request = journal.latest(plan_id, "intent")
     final = journal.latest(plan_id, "result")
     if final and not final.get("blocks_target"):
+        if request is not None:
+            revoke_on_unexpected(journal, request, plan_id, clock(), final["status"])
         journal.append(plan_id, "duplicate", clock(), final)
         return "duplicate"
-    request = journal.latest(plan_id, "intent")
     destination = None if real else MockDestination(journal, args.destination, clock)
     if request and (request.get("real_config") != (real.config if real else None)):
         raise ValueError("intent belongs to a different destination")
@@ -433,8 +456,7 @@ def execute(args, sigil, journal, clock, real):
         if (now >= active_plan["expires_at_sec"]
                 or (permit_expiry is not None and now >= permit_expiry)
                 or os.path.lexists(args.stop_file)):
-            revoke_on_unexpected(journal, request, plan_id, now, "dispatch_stopped")
-            return outcome(journal, plan_id, now, "dispatch_stopped", handoff=True)
+            return outcome(journal, plan_id, now, "dispatch_stopped", request=request, handoff=True)
         if real:
             try:
                 real.submit(request["request_id"])
@@ -444,10 +466,7 @@ def execute(args, sigil, journal, clock, real):
             destination.submit(request)
 
     if real:
-        status = reconcile(journal, sigil, plan_id, request, real, clock)
-        if status not in ("awaiting_run", "verifying"):
-            revoke_on_unexpected(journal, request, plan_id, clock(), status)
-        return status
+        return reconcile(journal, sigil, plan_id, request, real, clock)
 
     request_id = request["request_id"]
     receipt, completed = destination.lookup(request_id)
@@ -468,8 +487,8 @@ def execute(args, sigil, journal, clock, real):
     if status == "verifying":
         journal.append(plan_id, "verifying", clock(), details)
         return status
-    revoke_on_unexpected(journal, request, plan_id, clock(), status)
-    return outcome(journal, plan_id, clock(), status, handoff=status != "recovered", **details)
+    return outcome(journal, plan_id, clock(), status, request=request,
+                   handoff=status != "recovered", **details)
 
 
 def reconcile(journal, sigil, plan_id, request, real, clock):
@@ -489,15 +508,17 @@ def reconcile(journal, sigil, plan_id, request, real, clock):
             if now < request["deadline"]:
                 return "awaiting_run"
             if journal.latest(plan_id, "result"):
+                revoke_on_unexpected(journal, request, plan_id, now, "unknown_state")
                 return "unknown_state"
-            return outcome(journal, plan_id, now, "unknown_state",
+            return outcome(journal, plan_id, now, "unknown_state", request=request,
                            request_id=run_id, handoff=True, blocks_target=True)
         receipt = dict(request_id=run_id, state=state, completed=clock(), component=after)
         journal.append(plan_id, "receipt", clock(), receipt)
 
     completed = receipt["completed"]
     if receipt["state"] != "succeeded" or receipt["component"]["state"] != "running":
-        return outcome(journal, plan_id, clock(), "restart_unconfirmed", request_id=run_id, handoff=True)
+        return outcome(journal, plan_id, clock(), "restart_unconfirmed", request=request,
+                       request_id=run_id, handoff=True)
     expiry = completed + plan["verification_ttl"]
     try:
         samples = real.recovery_samples(clock, completed, plan["window"], expiry)
@@ -510,8 +531,8 @@ def reconcile(journal, sigil, plan_id, request, real, clock):
     if status == "verifying":
         journal.append(plan_id, "verifying", now, dict(samples=samples))
         return status
-    return outcome(journal, plan_id, now, status, request_id=run_id, observations=samples,
-                   handoff=status != "recovered")
+    return outcome(journal, plan_id, now, status, request=request, request_id=run_id,
+                   observations=samples, handoff=status != "recovered")
 
 
 def plan_source(args, journal, real, plan_id):
