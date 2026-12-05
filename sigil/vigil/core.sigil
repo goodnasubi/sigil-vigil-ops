@@ -34,7 +34,7 @@ pub struct CauseCandidate {
 pub struct RunbookSpec {
   runbook_id: String,
   version: String,
-  digest: String,
+  digest: String,  // 既存入力との互換用。照合には本体から算出した値を使う。
   expected_digest: String,
   cause_class: String,
   target_selector: String,
@@ -106,6 +106,72 @@ pub fn new_runbook_spec(runbook_id: String, version: String, digest: String, exp
   effects none
 {
   return RunbookSpec { runbook_id: runbook_id, version: version, digest: digest, expected_digest: expected_digest, cause_class: cause_class, target_selector: target_selector, required_obs_keys: required_obs_keys, excluded_obs_keys: excluded_obs_keys, action: action, ttl_sec: ttl_sec };
+}
+
+fn push_string_array(nodes: &mut List<JsonNode>, values: &List<String>) -> Int
+  intent "文字列一覧を JSON ノード表へ追加して配列の位置を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut items = List.new();
+  let mut i = 0;
+  while i < values.len() {
+    match values.get(i) {
+      Some(value) => {
+        items.push(nodes.len());
+        nodes.push(JsonNode.Str(value.clone()));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let index = nodes.len();
+  nodes.push(JsonNode.Array(items));
+  return index;
+}
+
+pub fn runbook_content_digest(rb: &RunbookSpec) -> Result<String, Int>
+  intent "第1段のランブック定義を固定順の UTF-8 JSON 配列に直列化して SHA-256 を算出する"
+  requires none
+  ensures none
+  effects none
+{
+  // digest と expected_digest は本体に含めない。
+  let mut nodes = List.new();
+  nodes.push(JsonNode.Str(rb.runbook_id.clone()));
+  nodes.push(JsonNode.Str(rb.version.clone()));
+  nodes.push(JsonNode.Str(rb.cause_class.clone()));
+  nodes.push(JsonNode.Str(rb.target_selector.clone()));
+  nodes.push(JsonNode.Str(rb.action.clone()));
+  nodes.push(JsonNode.Int(rb.ttl_sec));
+  let required = push_string_array(&mut nodes, &rb.required_obs_keys);
+  let excluded = push_string_array(&mut nodes, &rb.excluded_obs_keys);
+
+  let mut fields = List.new();
+  fields.push(0);  // runbook_id
+  fields.push(1);  // version
+  fields.push(2);  // cause_class
+  fields.push(3);  // target_selector
+  fields.push(required);
+  fields.push(excluded);
+  fields.push(4);  // action
+  fields.push(5);  // ttl_sec
+  let root = nodes.len();
+  nodes.push(JsonNode.Array(fields));
+  let body = json.stringify(&JsonValue.new(nodes, root))?;
+
+  let digest = sha256(&body);
+  let hex = "0123456789abcdef".as_bytes();
+  let mut out = "sha256:".as_bytes();
+  let mut i = 0;
+  while i < digest.byte_len() {
+    let byte = digest.get(i).unwrap_or(0);
+    out.push(hex.get(byte / 16).unwrap_or(48));
+    out.push(hex.get(byte % 16).unwrap_or(48));
+    i = i + 1;
+  }
+  return out.to_string_utf8().map_err(|e| 400);
 }
 
 pub fn plan_id(p: &VersionedPlan) -> String
@@ -225,11 +291,50 @@ fn is_fresh(event: &DetectionEvent, obs: &Observation) -> Bool
   ensures none
   effects none
 {
-  if obs.observed_at_sec > event.now_sec {
+  if obs.observed_at_sec > event.now_sec || event.max_obs_age_sec < 0 {
     return false;
+  }
+  if event.now_sec >= 0 && obs.observed_at_sec < 0 {
+    return obs.observed_at_sec >= event.now_sec - event.max_obs_age_sec;
   }
   let age = event.now_sec - obs.observed_at_sec;
   return age <= event.max_obs_age_sec;
+}
+
+fn supporting_obs_hold(event: &DetectionEvent, obs_id: &String) -> Option<HoldReason>
+  intent "支持観測 ID が対象の一意で新鮮な観測を参照するか検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut found = false;
+  let mut stale = false;
+  let mut i = 0;
+  while i < event.observations.len() {
+    match event.observations.get(i) {
+      Some(obs) => {
+        if obs.obs_id.clone() == obs_id.clone() {
+          if found || obs.target.clone() != event.target.clone() {
+            return Some(HoldReason.InsufficientObservation);
+          }
+          if obs.is_refutation {
+            return Some(HoldReason.Refuted);
+          }
+          found = true;
+          stale = !is_fresh(&event, &obs);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if !found {
+    return Some(HoldReason.InsufficientObservation);
+  }
+  if stale {
+    return Some(HoldReason.StaleObservation);
+  }
+  return None;
 }
 
 fn find_fresh_obs_for_key(event: &DetectionEvent, key: &String) -> Option<String>
@@ -356,6 +461,21 @@ pub fn evaluate_proposal(event: &DetectionEvent, candidates: &List<CauseCandidat
   let mut cand_cause_class = "";
   match candidates.get(matched_idx) {
     Some(c) => {
+      let mut j = 0;
+      while j < c.supporting_obs_ids.len() {
+        match c.supporting_obs_ids.get(j) {
+          Some(obs_id) => {
+            match supporting_obs_hold(&event, &obs_id) {
+              Some(reason) => {
+                return ProposalOutcome.Held(reason, clone_candidates(&candidates));
+              }
+              None => {}
+            }
+          }
+          None => {}
+        }
+        j = j + 1;
+      }
       cand_cause_class = c.cause_class.clone();
     }
     None => {
@@ -390,7 +510,16 @@ pub fn evaluate_proposal(event: &DetectionEvent, candidates: &List<CauseCandidat
   match runbooks.get(rb_idx) {
     Some(rb) => {
       // 3. 版・内容ダイジェストの照合
-      if rb.digest.clone() != rb.expected_digest.clone() {
+      let mut digest = "";
+      match runbook_content_digest(&rb) {
+        Ok(value) => {
+          digest = value;
+        }
+        Err(_) => {
+          return ProposalOutcome.Held(HoldReason.InvalidRunbook, clone_candidates(&candidates));
+        }
+      }
+      if digest.clone() != rb.expected_digest.clone() {
         return ProposalOutcome.Held(HoldReason.VersionMismatch, clone_candidates(&candidates));
       }
 
@@ -429,7 +558,7 @@ pub fn evaluate_proposal(event: &DetectionEvent, candidates: &List<CauseCandidat
 
       let plan_id_bytes = event.event_id.as_bytes().concat(&":".as_bytes()).concat(&rb.runbook_id.as_bytes()).concat(&"@".as_bytes()).concat(&rb.version.as_bytes());
       let plan_id = plan_id_bytes.to_string_utf8().unwrap_or(event.event_id.clone());
-      let plan = VersionedPlan { plan_id: plan_id, event_id: event.event_id.clone(), target: event.target.clone(), cause_class: cand_cause_class.clone(), runbook_id: rb.runbook_id.clone(), runbook_version: rb.version.clone(), runbook_digest: rb.digest.clone(), action: rb.action.clone(), expires_at_sec: event.now_sec + rb.ttl_sec, evidence_obs_ids: evidence };
+      let plan = VersionedPlan { plan_id: plan_id, event_id: event.event_id.clone(), target: event.target.clone(), cause_class: cand_cause_class.clone(), runbook_id: rb.runbook_id.clone(), runbook_version: rb.version.clone(), runbook_digest: digest, action: rb.action.clone(), expires_at_sec: event.now_sec + rb.ttl_sec, evidence_obs_ids: evidence };
       return ProposalOutcome.Planned(plan);
     }
     None => {

@@ -3,7 +3,9 @@
 //   100xx: 固定入力 1 件から版付き計画の再現
 //   101xx: 観測不足（InsufficientObservation）
 //   102xx: 競合（AmbiguousCandidate: 原因候補複数・ランブック複数）
-//   103xx: 版不一致（VersionMismatch）
+//   103xx: ランブック本体と期待ダイジェストの不一致（VersionMismatch）
+//   104xx: 非正 TTL
+//   105xx: 支持観測 ID の対象・鮮度・存在の照合
 
 module vigiltest.coretest
   targets server
@@ -42,7 +44,7 @@ fn test_fixed_input_planned() -> Int
   let mut req_keys = List.new();
   req_keys.push("error_rate_high");
   let mut runbooks = List.new();
-  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys, List.new(), "container.restart", 300));
+  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "legacy-digest", "sha256:cb87490c2a75edc6ab6b7968711b5be1b12c3d0bea392a3dd4896464d39cbea5", "process_hang", "svc-api", req_keys, List.new(), "container.restart", 300));
 
   let outcome = evaluate_proposal(&event, &candidates, &runbooks);
   match outcome {
@@ -53,7 +55,7 @@ fn test_fixed_input_planned() -> Int
       if plan_runbook_version(&plan) != "v1" {
         return 10002;
       }
-      if plan_runbook_digest(&plan) != "sha256:abc123" {
+      if plan_runbook_digest(&plan) != "sha256:cb87490c2a75edc6ab6b7968711b5be1b12c3d0bea392a3dd4896464d39cbea5" {
         return 10003;
       }
       if plan_action(&plan) != "container.restart" {
@@ -87,7 +89,7 @@ fn test_insufficient_observation() -> Int
   let mut req_keys = List.new();
   req_keys.push("error_rate_high");
   let mut runbooks = List.new();
-  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys, List.new(), "container.restart", 300));
+  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "legacy-digest", "sha256:cb87490c2a75edc6ab6b7968711b5be1b12c3d0bea392a3dd4896464d39cbea5", "process_hang", "svc-api", req_keys, List.new(), "container.restart", 300));
 
   let outcome = evaluate_proposal(&event, &candidates, &runbooks);
   match outcome {
@@ -128,7 +130,7 @@ fn test_ambiguous_candidate() -> Int
   let mut req_keys = List.new();
   req_keys.push("error_rate_high");
   let mut runbooks = List.new();
-  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys, List.new(), "container.restart", 300));
+  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "legacy-digest", "sha256:cb87490c2a75edc6ab6b7968711b5be1b12c3d0bea392a3dd4896464d39cbea5", "process_hang", "svc-api", req_keys, List.new(), "container.restart", 300));
 
   let out_a = evaluate_proposal(&event, &cands_multi, &runbooks);
   match out_a {
@@ -190,7 +192,7 @@ fn test_version_mismatch() -> Int
   let mut req_keys = List.new();
   req_keys.push("error_rate_high");
   let mut runbooks = List.new();
-  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "sha256:tampered", "sha256:abc123", "process_hang", "svc-api", req_keys, List.new(), "container.restart", 300));
+  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "sha256:cb87490c2a75edc6ab6b7968711b5be1b12c3d0bea392a3dd4896464d39cbea5", "sha256:cb87490c2a75edc6ab6b7968711b5be1b12c3d0bea392a3dd4896464d39cbea5", "process_hang", "svc-api", req_keys, List.new(), "container.stop", 300));
 
   let outcome = evaluate_proposal(&event, &candidates, &runbooks);
   match outcome {
@@ -228,7 +230,7 @@ fn test_non_positive_ttl() -> Int
   let mut req_keys_zero = List.new();
   req_keys_zero.push("error_rate_high");
   let mut rbs_zero = List.new();
-  rbs_zero.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys_zero, List.new(), "container.restart", 0));
+  rbs_zero.push(new_runbook_spec("rb-restart-api", "v1", "legacy-digest", "sha256:67cc44cb140e0f4c715a5c627e472c19d305810167be3c3241533ac60075a6f0", "process_hang", "svc-api", req_keys_zero, List.new(), "container.restart", 0));
 
   match evaluate_proposal(&event, &candidates, &rbs_zero) {
     ProposalOutcome.Planned(_) => {
@@ -245,7 +247,7 @@ fn test_non_positive_ttl() -> Int
   let mut req_keys_neg = List.new();
   req_keys_neg.push("error_rate_high");
   let mut rbs_neg = List.new();
-  rbs_neg.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys_neg, List.new(), "container.restart", 0 - 10));
+  rbs_neg.push(new_runbook_spec("rb-restart-api", "v1", "legacy-digest", "sha256:7b45f064fe91cfbac34e700c7feb661fb5016f8e50fdd2fd79863cb90b6b0a13", "process_hang", "svc-api", req_keys_neg, List.new(), "container.restart", 0 - 10));
 
   match evaluate_proposal(&event, &candidates, &rbs_neg) {
     ProposalOutcome.Planned(_) => {
@@ -260,8 +262,36 @@ fn test_non_positive_ttl() -> Int
   }
 }
 
+fn test_supporting_observation(support_id: String, support_target: String, support_time: Int, expected_hold: Int) -> Bool
+  intent "必須キーを別の新鮮な観測で満たした上で、支持観測 ID の判定を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut obs = List.new();
+  obs.push(new_observation("obs-required", "svc-api", "metric", "error_rate_high", 1700000090, false));
+  obs.push(new_observation("obs-support", support_target, "log", "process_timeout", support_time, false));
+  let event = new_detection_event("evt-support", "svc-api", 1700000080, 1700000100, 60, obs);
+
+  let mut support = List.new();
+  support.push("obs-required");
+  support.push(support_id);
+  let mut candidates = List.new();
+  candidates.push(new_cause_candidate("process_hang", "svc-api", support, List.new(), List.new()));
+
+  let mut required_keys = List.new();
+  required_keys.push("error_rate_high");
+  let mut runbooks = List.new();
+  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "legacy-digest", "sha256:cb87490c2a75edc6ab6b7968711b5be1b12c3d0bea392a3dd4896464d39cbea5", "process_hang", "svc-api", required_keys, List.new(), "container.restart", 300));
+
+  return match evaluate_proposal(&event, &candidates, &runbooks) {
+    ProposalOutcome.Planned(_) => expected_hold == 0,
+    ProposalOutcome.Held(reason, _) => hold_reason_code(&reason) == expected_hold,
+  };
+}
+
 pub fn run() -> Int
-  intent "第 1 段の純粋核試験（正常・観測不足・競合・版不一致・非正 TTL）を実行する"
+  intent "第 1 段の純粋核試験（正常・観測不足・競合・版不一致・非正 TTL・支持観測の照合）を実行する"
   requires none
   ensures none
   effects none
@@ -282,5 +312,24 @@ pub fn run() -> Int
   if r4 != 0 {
     return r4;
   }
-  return test_non_positive_ttl();
+  let r5 = test_non_positive_ttl();
+  if r5 != 0 {
+    return r5;
+  }
+  if !test_supporting_observation("obs-support", "svc-api", 1700000040, 0) {
+    return 10501;
+  }
+  if !test_supporting_observation("obs-unknown", "svc-api", 1700000040, 1) {
+    return 10502;
+  }
+  if !test_supporting_observation("obs-support", "svc-other", 1700000040, 1) {
+    return 10503;
+  }
+  if !test_supporting_observation("obs-support", "svc-api", 1700000039, 2) {
+    return 10504;
+  }
+  if !test_supporting_observation("obs-support", "svc-api", 1700000101, 2) {
+    return 10505;
+  }
+  return 0;
 }
