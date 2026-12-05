@@ -1,0 +1,286 @@
+// 第 1 段（純粋核。ADR 0079 決定 8・9）の試験。
+// `run` は 0 か、最初に落ちた番号を返す。
+//   100xx: 固定入力 1 件から版付き計画の再現
+//   101xx: 観測不足（InsufficientObservation）
+//   102xx: 競合（AmbiguousCandidate: 原因候補複数・ランブック複数）
+//   103xx: 版不一致（VersionMismatch）
+
+module vigiltest.coretest
+  targets server
+  trust none
+
+use vigil.core.ProposalOutcome;
+use vigil.core.evaluate_proposal;
+use vigil.core.hold_reason_code;
+use vigil.core.new_cause_candidate;
+use vigil.core.new_detection_event;
+use vigil.core.new_observation;
+use vigil.core.new_runbook_spec;
+use vigil.core.plan_action;
+use vigil.core.plan_evidence_len;
+use vigil.core.plan_expires_at_sec;
+use vigil.core.plan_id;
+use vigil.core.plan_runbook_digest;
+use vigil.core.plan_runbook_version;
+
+fn test_fixed_input_planned() -> Int
+  intent "固定入力 1 件から一意の版付き計画が再現されることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut obs = List.new();
+  obs.push(new_observation("obs-cpu-001", "svc-api", "metric", "error_rate_high", 1700000090, false));
+
+  let event = new_detection_event("evt-001", "svc-api", 1700000080, 1700000100, 60, obs);
+
+  let mut sup = List.new();
+  sup.push("obs-cpu-001");
+  let mut candidates = List.new();
+  candidates.push(new_cause_candidate("process_hang", "svc-api", sup, List.new(), List.new()));
+
+  let mut req_keys = List.new();
+  req_keys.push("error_rate_high");
+  let mut runbooks = List.new();
+  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys, List.new(), "container.restart", 300));
+
+  let outcome = evaluate_proposal(&event, &candidates, &runbooks);
+  match outcome {
+    ProposalOutcome.Planned(plan) => {
+      if plan_id(&plan) != "evt-001:rb-restart-api@v1" {
+        return 10001;
+      }
+      if plan_runbook_version(&plan) != "v1" {
+        return 10002;
+      }
+      if plan_runbook_digest(&plan) != "sha256:abc123" {
+        return 10003;
+      }
+      if plan_action(&plan) != "container.restart" {
+        return 10004;
+      }
+      if plan_expires_at_sec(&plan) != 1700000400 {
+        return 10005;
+      }
+      if plan_evidence_len(&plan) != 1 {
+        return 10006;
+      }
+      return 0;
+    }
+    ProposalOutcome.Held(_, _) => {
+      return 10099;
+    }
+  }
+}
+
+fn test_insufficient_observation() -> Int
+  intent "必須観測が欠けている場合に観測不足（InsufficientObservation）で保留されることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let event = new_detection_event("evt-002", "svc-api", 1700000080, 1700000100, 60, List.new());
+
+  let mut candidates = List.new();
+  candidates.push(new_cause_candidate("process_hang", "svc-api", List.new(), List.new(), List.new()));
+
+  let mut req_keys = List.new();
+  req_keys.push("error_rate_high");
+  let mut runbooks = List.new();
+  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys, List.new(), "container.restart", 300));
+
+  let outcome = evaluate_proposal(&event, &candidates, &runbooks);
+  match outcome {
+    ProposalOutcome.Planned(_) => {
+      return 10101;
+    }
+    ProposalOutcome.Held(reason, cands) => {
+      if hold_reason_code(&reason) != 1 {
+        return 10102;
+      }
+      if cands.len() != 1 {
+        return 10103;
+      }
+      return 0;
+    }
+  }
+}
+
+fn test_ambiguous_candidate() -> Int
+  intent "原因候補またはランブックが複数該当する場合に競合（AmbiguousCandidate）で保留されることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut obs = List.new();
+  obs.push(new_observation("obs-cpu-001", "svc-api", "metric", "error_rate_high", 1700000090, false));
+  let event = new_detection_event("evt-003", "svc-api", 1700000080, 1700000100, 60, obs);
+
+  // ケース A: 有効な原因候補が 2 件競合
+  let mut sup1 = List.new();
+  sup1.push("obs-cpu-001");
+  let mut sup2 = List.new();
+  sup2.push("obs-cpu-001");
+  let mut cands_multi = List.new();
+  cands_multi.push(new_cause_candidate("process_hang", "svc-api", sup1, List.new(), List.new()));
+  cands_multi.push(new_cause_candidate("memory_leak", "svc-api", sup2, List.new(), List.new()));
+
+  let mut req_keys = List.new();
+  req_keys.push("error_rate_high");
+  let mut runbooks = List.new();
+  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys, List.new(), "container.restart", 300));
+
+  let out_a = evaluate_proposal(&event, &cands_multi, &runbooks);
+  match out_a {
+    ProposalOutcome.Planned(_) => {
+      return 10201;
+    }
+    ProposalOutcome.Held(reason, cands) => {
+      if hold_reason_code(&reason) != 3 {
+        return 10202;
+      }
+      if cands.len() != 2 {
+        return 10203;
+      }
+    }
+  }
+
+  // ケース B: 原因候補は 1 件だがランブックが 2 件競合
+  let mut sup_single = List.new();
+  sup_single.push("obs-cpu-001");
+  let mut cands_single = List.new();
+  cands_single.push(new_cause_candidate("process_hang", "svc-api", sup_single, List.new(), List.new()));
+
+  let mut req_keys_b = List.new();
+  req_keys_b.push("error_rate_high");
+  runbooks.push(new_runbook_spec("rb-restart-api-alt", "v1", "sha256:def456", "sha256:def456", "process_hang", "svc-api", req_keys_b, List.new(), "orchestra.rollout", 300));
+
+  let out_b = evaluate_proposal(&event, &cands_single, &runbooks);
+  match out_b {
+    ProposalOutcome.Planned(_) => {
+      return 10204;
+    }
+    ProposalOutcome.Held(reason, cands) => {
+      if hold_reason_code(&reason) != 3 {
+        return 10205;
+      }
+      if cands.len() != 1 {
+        return 10206;
+      }
+      return 0;
+    }
+  }
+}
+
+fn test_version_mismatch() -> Int
+  intent "ランブックのダイジェストが期待値と一致しない場合に版不一致（VersionMismatch）で保留されることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut obs = List.new();
+  obs.push(new_observation("obs-cpu-001", "svc-api", "metric", "error_rate_high", 1700000090, false));
+  let event = new_detection_event("evt-004", "svc-api", 1700000080, 1700000100, 60, obs);
+
+  let mut sup = List.new();
+  sup.push("obs-cpu-001");
+  let mut candidates = List.new();
+  candidates.push(new_cause_candidate("process_hang", "svc-api", sup, List.new(), List.new()));
+
+  let mut req_keys = List.new();
+  req_keys.push("error_rate_high");
+  let mut runbooks = List.new();
+  runbooks.push(new_runbook_spec("rb-restart-api", "v1", "sha256:tampered", "sha256:abc123", "process_hang", "svc-api", req_keys, List.new(), "container.restart", 300));
+
+  let outcome = evaluate_proposal(&event, &candidates, &runbooks);
+  match outcome {
+    ProposalOutcome.Planned(_) => {
+      return 10301;
+    }
+    ProposalOutcome.Held(reason, cands) => {
+      if hold_reason_code(&reason) != 5 {
+        return 10302;
+      }
+      if cands.len() != 1 {
+        return 10303;
+      }
+      return 0;
+    }
+  }
+}
+
+fn test_non_positive_ttl() -> Int
+  intent "ttl_sec が 0 または負のランブックで計画を発行せず InvalidRunbook で保留されることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut obs = List.new();
+  obs.push(new_observation("obs-cpu-001", "svc-api", "metric", "error_rate_high", 1700000090, false));
+  let event = new_detection_event("evt-005", "svc-api", 1700000080, 1700000100, 60, obs);
+
+  let mut sup = List.new();
+  sup.push("obs-cpu-001");
+  let mut candidates = List.new();
+  candidates.push(new_cause_candidate("process_hang", "svc-api", sup, List.new(), List.new()));
+
+  // ケース A: ttl_sec == 0
+  let mut req_keys_zero = List.new();
+  req_keys_zero.push("error_rate_high");
+  let mut rbs_zero = List.new();
+  rbs_zero.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys_zero, List.new(), "container.restart", 0));
+
+  match evaluate_proposal(&event, &candidates, &rbs_zero) {
+    ProposalOutcome.Planned(_) => {
+      return 10401;
+    }
+    ProposalOutcome.Held(reason, _) => {
+      if hold_reason_code(&reason) != 7 {
+        return 10402;
+      }
+    }
+  }
+
+  // ケース B: ttl_sec < 0
+  let mut req_keys_neg = List.new();
+  req_keys_neg.push("error_rate_high");
+  let mut rbs_neg = List.new();
+  rbs_neg.push(new_runbook_spec("rb-restart-api", "v1", "sha256:abc123", "sha256:abc123", "process_hang", "svc-api", req_keys_neg, List.new(), "container.restart", 0 - 10));
+
+  match evaluate_proposal(&event, &candidates, &rbs_neg) {
+    ProposalOutcome.Planned(_) => {
+      return 10403;
+    }
+    ProposalOutcome.Held(reason, _) => {
+      if hold_reason_code(&reason) != 7 {
+        return 10404;
+      }
+      return 0;
+    }
+  }
+}
+
+pub fn run() -> Int
+  intent "第 1 段の純粋核試験（正常・観測不足・競合・版不一致・非正 TTL）を実行する"
+  requires none
+  ensures none
+  effects none
+{
+  let r1 = test_fixed_input_planned();
+  if r1 != 0 {
+    return r1;
+  }
+  let r2 = test_insufficient_observation();
+  if r2 != 0 {
+    return r2;
+  }
+  let r3 = test_ambiguous_candidate();
+  if r3 != 0 {
+    return r3;
+  }
+  let r4 = test_version_mismatch();
+  if r4 != 0 {
+    return r4;
+  }
+  return test_non_positive_ttl();
+}

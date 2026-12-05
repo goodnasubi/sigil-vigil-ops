@@ -1,0 +1,583 @@
+// sigil-vigil-ops の提案 CLI 入口（ADR 0079 決定 8・9）。
+// 純粋核 vigil.core（effects none）を呼び出し、書き込み能力なし（fs.read のみ）で固定入力から提案を出力する。
+//
+// 使い方:
+//   propose --input <file>
+//
+// 終了コード:
+//   0: 提案（版付き計画または保留）を出力
+//   1: 入力 JSON の構文・スキーマ不正
+//   2: 引数不正・ファイル読み込みエラー
+
+module vigil.cli
+  targets server
+  trust none
+
+use vigil.core.CauseCandidate;
+use vigil.core.DetectionEvent;
+use vigil.core.HoldReason;
+use vigil.core.Observation;
+use vigil.core.ProposalOutcome;
+use vigil.core.RunbookSpec;
+use vigil.core.evaluate_proposal;
+use vigil.core.new_cause_candidate;
+use vigil.core.new_detection_event;
+use vigil.core.new_observation;
+use vigil.core.new_runbook_spec;
+use vigil.core.plan_action;
+use vigil.core.plan_evidence_len;
+use vigil.core.plan_expires_at_sec;
+use vigil.core.plan_id;
+use vigil.core.plan_runbook_digest;
+use vigil.core.plan_runbook_version;
+
+fn max_input_bytes() -> Int
+  intent "提案 CLI の入力ファイル上限（64 KiB）"
+  requires none
+  ensures result == 65536
+  effects none
+{
+  return 65536;
+}
+
+fn node_at(v: &JsonValue, idx: Int) -> Option<JsonNode>
+  intent "ノード表の idx 番目のノードを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let nodes = v.nodes();
+  return match nodes.get(idx) {
+    Some(n) => Some(n.clone()),
+    None => None,
+  };
+}
+
+fn object_fields(v: &JsonValue, idx: Int) -> Option<List<JsonField>>
+  intent "idx 番目のノードがオブジェクトならそのフィールド一覧を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Object(f) => Some(f),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+fn array_items(v: &JsonValue, idx: Int) -> Option<List<Int>>
+  intent "idx 番目のノードが配列ならその要素インデックス一覧を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Array(items) => Some(items),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+fn string_at(v: &JsonValue, idx: Int) -> Option<String>
+  intent "idx 番目のノードが文字列ならその値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Str(s) => Some(s),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+fn int_at(v: &JsonValue, idx: Int) -> Option<Int>
+  intent "idx 番目のノードが整数ならその値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Int(i) => Some(i + 0),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+fn bool_at(v: &JsonValue, idx: Int) -> Option<Bool>
+  intent "idx 番目のノードが真偽値ならその値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Bool(b) => Some(b),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+fn child(fields: &List<JsonField>, key: &String) -> Option<Int>
+  intent "オブジェクトのフィールド一覧からキーに対応する値ノードのインデックスを探す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(f) => {
+        if f.name() == key.clone() {
+          return Some(f.index() + 0);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn req_str(v: &JsonValue, fields: &List<JsonField>, key: &String) -> Result<String, String>
+  intent "必須の文字列フィールドを読む"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = child(&fields, &key).ok_or("missing string field")?;
+  return string_at(&v, idx).ok_or("expected string");
+}
+
+fn req_int(v: &JsonValue, fields: &List<JsonField>, key: &String) -> Result<Int, String>
+  intent "必須の整数フィールドを読む"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = child(&fields, &key).ok_or("missing int field")?;
+  return int_at(&v, idx).ok_or("expected int");
+}
+
+fn req_bool(v: &JsonValue, fields: &List<JsonField>, key: &String) -> Result<Bool, String>
+  intent "必須の真偽値フィールドを読む"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = child(&fields, &key).ok_or("missing bool field")?;
+  return bool_at(&v, idx).ok_or("expected bool");
+}
+
+fn req_str_list(v: &JsonValue, fields: &List<JsonField>, key: &String) -> Result<List<String>, String>
+  intent "必須の文字列配列フィールドを読む"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = child(&fields, &key).ok_or("missing array field")?;
+  let items = array_items(&v, idx).ok_or("expected array")?;
+  let mut out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let elem_idx = match items.get(i) {
+      Some(n) => n + 0,
+      None => 0 - 1,
+    };
+    let s = string_at(&v, elem_idx).ok_or("expected string in array")?;
+    out.push(s);
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+fn parse_observations(v: &JsonValue, idx: Int) -> Result<List<Observation>, String>
+  intent "観測配列を解釈する"
+  requires none
+  ensures none
+  effects none
+{
+  let items = array_items(&v, idx).ok_or("observations must be array")?;
+  let mut out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let elem_idx = match items.get(i) {
+      Some(n) => n + 0,
+      None => 0 - 1,
+    };
+    let fields = object_fields(&v, elem_idx).ok_or("observation must be object")?;
+    let obs_id = req_str(&v, &fields, &"obs_id")?;
+    let target = req_str(&v, &fields, &"target")?;
+    let kind = req_str(&v, &fields, &"kind")?;
+    let key = req_str(&v, &fields, &"key")?;
+    let observed_at_sec = req_int(&v, &fields, &"observed_at_sec")?;
+    let is_refutation = req_bool(&v, &fields, &"is_refutation")?;
+    out.push(new_observation(obs_id, target, kind, key, observed_at_sec, is_refutation));
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+fn parse_event(v: &JsonValue, idx: Int) -> Result<DetectionEvent, String>
+  intent "検知イベントオブジェクトを解釈する"
+  requires none
+  ensures none
+  effects none
+{
+  let fields = object_fields(&v, idx).ok_or("event must be object")?;
+  let event_id = req_str(&v, &fields, &"event_id")?;
+  let target = req_str(&v, &fields, &"target")?;
+  let occurred_at_sec = req_int(&v, &fields, &"occurred_at_sec")?;
+  let now_sec = req_int(&v, &fields, &"now_sec")?;
+  let max_obs_age_sec = req_int(&v, &fields, &"max_obs_age_sec")?;
+  let obs_idx = child(&fields, &"observations").ok_or("missing observations")?;
+  let observations = parse_observations(&v, obs_idx)?;
+  return Ok(new_detection_event(event_id, target, occurred_at_sec, now_sec, max_obs_age_sec, observations));
+}
+
+fn parse_candidates(v: &JsonValue, idx: Int) -> Result<List<CauseCandidate>, String>
+  intent "原因候補配列を解釈する"
+  requires none
+  ensures none
+  effects none
+{
+  let items = array_items(&v, idx).ok_or("candidates must be array")?;
+  let mut out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let elem_idx = match items.get(i) {
+      Some(n) => n + 0,
+      None => 0 - 1,
+    };
+    let fields = object_fields(&v, elem_idx).ok_or("candidate must be object")?;
+    let cause_class = req_str(&v, &fields, &"cause_class")?;
+    let target = req_str(&v, &fields, &"target")?;
+    let supporting_obs_ids = req_str_list(&v, &fields, &"supporting_obs_ids")?;
+    let refuting_obs_ids = req_str_list(&v, &fields, &"refuting_obs_ids")?;
+    let missing_keys = req_str_list(&v, &fields, &"missing_keys")?;
+    out.push(new_cause_candidate(cause_class, target, supporting_obs_ids, refuting_obs_ids, missing_keys));
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+fn parse_runbooks(v: &JsonValue, idx: Int) -> Result<List<RunbookSpec>, String>
+  intent "ランブック定義配列を解釈する"
+  requires none
+  ensures none
+  effects none
+{
+  let items = array_items(&v, idx).ok_or("runbooks must be array")?;
+  let mut out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let elem_idx = match items.get(i) {
+      Some(n) => n + 0,
+      None => 0 - 1,
+    };
+    let fields = object_fields(&v, elem_idx).ok_or("runbook must be object")?;
+    let runbook_id = req_str(&v, &fields, &"runbook_id")?;
+    let version = req_str(&v, &fields, &"version")?;
+    let digest = req_str(&v, &fields, &"digest")?;
+    let expected_digest = req_str(&v, &fields, &"expected_digest")?;
+    let cause_class = req_str(&v, &fields, &"cause_class")?;
+    let target_selector = req_str(&v, &fields, &"target_selector")?;
+    let required_obs_keys = req_str_list(&v, &fields, &"required_obs_keys")?;
+    let excluded_obs_keys = req_str_list(&v, &fields, &"excluded_obs_keys")?;
+    let action = req_str(&v, &fields, &"action")?;
+    let ttl_sec = req_int(&v, &fields, &"ttl_sec")?;
+    if ttl_sec <= 0 {
+      return Err("ttl_sec must be positive");
+    }
+    out.push(new_runbook_spec(runbook_id, version, digest, expected_digest, cause_class, target_selector, required_obs_keys, excluded_obs_keys, action, ttl_sec));
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+fn hold_reason_name(r: &HoldReason) -> String
+  intent "保留理由の識別名を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    HoldReason.InsufficientObservation => "insufficient_observation",
+    HoldReason.StaleObservation => "stale_observation",
+    HoldReason.AmbiguousCandidate => "ambiguous_candidate",
+    HoldReason.NoMatchingRunbook => "no_matching_runbook",
+    HoldReason.VersionMismatch => "version_mismatch",
+    HoldReason.Refuted => "refuted",
+    HoldReason.InvalidRunbook => "invalid_runbook",
+  };
+}
+
+fn append_str(buf: Bytes, s: &String) -> Bytes
+  intent "バイト列の末尾へ文字列を追加する"
+  requires none
+  ensures none
+  effects none
+{
+  return buf.concat(&s.as_bytes());
+}
+
+fn digit_str(d: Int) -> String
+  intent "0〜9 の数字を 1 文字の文字列へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if d == 0 {
+    return "0";
+  }
+  if d == 1 {
+    return "1";
+  }
+  if d == 2 {
+    return "2";
+  }
+  if d == 3 {
+    return "3";
+  }
+  if d == 4 {
+    return "4";
+  }
+  if d == 5 {
+    return "5";
+  }
+  if d == 6 {
+    return "6";
+  }
+  if d == 7 {
+    return "7";
+  }
+  if d == 8 {
+    return "8";
+  }
+  return "9";
+}
+
+fn int_to_string(n: Int) -> String
+  intent "整数を 10 進文字列へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if n == 0 {
+    return "0";
+  }
+  let neg = n < 0;
+  let mut x = n;
+  if neg {
+    x = 0 - n;
+  }
+  let mut rev = List.new();
+  while x > 0 {
+    rev.push(x % 10);
+    x = x / 10;
+  }
+  let mut b = "".as_bytes();
+  if neg {
+    b = append_str(b, &"-");
+  }
+  let mut i = rev.len() - 1;
+  while i >= 0 {
+    match rev.get(i) {
+      Some(d) => {
+        b = append_str(b, &digit_str(d + 0));
+      }
+      None => {}
+    }
+    i = i - 1;
+  }
+  return b.to_string_utf8().unwrap_or("0");
+}
+
+fn hex_digit_byte(n: Int) -> Int
+  intent "0〜15 の値を小文字 16 進 ASCII バイトへ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if n < 10 {
+    return 48 + n;
+  }
+  return 87 + n;
+}
+
+fn append_json_string(buf: Bytes, s: &String) -> Bytes
+  intent "文字列を RFC 8259 準拠の JSON 文字列リテラルとしてエスケープして追記する"
+  requires none
+  ensures none
+  effects none
+{
+  let src = s.as_bytes();
+  let n = src.byte_len();
+  let mut out = Bytes.new();
+  let mut k = 0;
+  while k < buf.byte_len() {
+    out.push(buf.get(k).unwrap_or(0));
+    k = k + 1;
+  }
+  out.push(34);
+  let mut i = 0;
+  while i < n {
+    let c = src.get(i).unwrap_or(0);
+    if c == 34 {
+      out.push(92);
+      out.push(34);
+    } else if c == 92 {
+      out.push(92);
+      out.push(92);
+    } else if c == 8 {
+      out.push(92);
+      out.push(98);
+    } else if c == 12 {
+      out.push(92);
+      out.push(102);
+    } else if c == 10 {
+      out.push(92);
+      out.push(110);
+    } else if c == 13 {
+      out.push(92);
+      out.push(114);
+    } else if c == 9 {
+      out.push(92);
+      out.push(116);
+    } else if c < 32 {
+      out.push(92);
+      out.push(117);
+      out.push(48);
+      out.push(48);
+      out.push(hex_digit_byte(c / 16));
+      out.push(hex_digit_byte(c % 16));
+    } else {
+      out.push(c);
+    }
+    i = i + 1;
+  }
+  out.push(34);
+  return out;
+}
+
+fn format_outcome(outcome: &ProposalOutcome) -> String
+  intent "判定結果を決定的な JSON 文字列へ整形する"
+  requires none
+  ensures none
+  effects none
+{
+  match outcome {
+    ProposalOutcome.Planned(plan) => {
+      let mut b = "{\"status\":\"planned\",\"plan_id\":".as_bytes();
+      b = append_json_string(b, &plan_id(&plan));
+      b = append_str(b, &",\"runbook_version\":");
+      b = append_json_string(b, &plan_runbook_version(&plan));
+      b = append_str(b, &",\"runbook_digest\":");
+      b = append_json_string(b, &plan_runbook_digest(&plan));
+      b = append_str(b, &",\"action\":");
+      b = append_json_string(b, &plan_action(&plan));
+      b = append_str(b, &",\"expires_at_sec\":");
+      b = append_str(b, &int_to_string(plan_expires_at_sec(&plan)));
+      b = append_str(b, &",\"evidence_count\":");
+      b = append_str(b, &int_to_string(plan_evidence_len(&plan)));
+      b = append_str(b, &"}");
+      return b.to_string_utf8().unwrap_or("");
+    }
+    ProposalOutcome.Held(reason, cands) => {
+      let mut b = "{\"status\":\"held\",\"reason\":".as_bytes();
+      b = append_json_string(b, &hold_reason_name(&reason));
+      b = append_str(b, &",\"candidate_count\":");
+      b = append_str(b, &int_to_string(cands.len()));
+      b = append_str(b, &"}");
+      return b.to_string_utf8().unwrap_or("");
+    }
+  }
+}
+
+pub fn propose_from_bytes(data: &Bytes) -> Result<String, String>
+  intent "固定入力 JSON バイト列から純粋核 evaluate_proposal を呼び、提案 JSON を返す"
+  requires none
+  ensures none
+  effects none
+{
+  if data.byte_len() > max_input_bytes() {
+    return Err("input too large");
+  }
+  let v = json.parse(&data).map_err(|e| "invalid json")?;
+  let root = object_fields(&v, v.root()).ok_or("root must be object")?;
+  let event_idx = child(&root, &"event").ok_or("missing event")?;
+  let cands_idx = child(&root, &"candidates").ok_or("missing candidates")?;
+  let rbs_idx = child(&root, &"runbooks").ok_or("missing runbooks")?;
+  let event = parse_event(&v, event_idx)?;
+  let candidates = parse_candidates(&v, cands_idx)?;
+  let runbooks = parse_runbooks(&v, rbs_idx)?;
+  let outcome = evaluate_proposal(&event, &candidates, &runbooks);
+  return Ok(format_outcome(&outcome));
+}
+
+pub fn run(argv: &List<String>) -> Int
+  intent "CLI 引数を解釈し、読み取り専用で固定入力から提案を出力する"
+  requires none
+  ensures result >= 0 && result <= 2
+  effects console, fs.read
+{
+  if argv.len() < 3 {
+    console.err(&"usage: vigil-ops propose --input <file>");
+    return 2;
+  }
+  let cmd = match argv.get(0) {
+    Some(s) => s.clone(),
+    None => "",
+  };
+  let flag = match argv.get(1) {
+    Some(s) => s.clone(),
+    None => "",
+  };
+  let path = match argv.get(2) {
+    Some(s) => s.clone(),
+    None => "",
+  };
+  if cmd != "propose" || flag != "--input" || path == "" {
+    console.err(&"usage: vigil-ops propose --input <file>");
+    return 2;
+  }
+  match fs.read_bytes(&Path.new(&path), max_input_bytes()) {
+    Ok(data) => {
+      match propose_from_bytes(&data) {
+        Ok(out) => {
+          console.log(&out);
+          return 0;
+        }
+        Err(msg) => {
+          console.err(&msg);
+          return 1;
+        }
+      }
+    }
+    Err(_) => {
+      console.err(&"failed to read input file");
+      return 2;
+    }
+  }
+}
+
+pub fn main() -> Int
+  intent "提案 CLI 入口（--raw-argv、書き込み能力なし）"
+  requires none
+  ensures none
+  effects console, env, fs.read, process
+{
+  let code = run(&env.args());
+  process.exit(code);
+  return code;
+}
