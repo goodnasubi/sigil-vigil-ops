@@ -17,13 +17,22 @@ pub fn authorize(now: Int, expiry: Int, stopped: Bool, approved: &String, curren
   if approved.clone() == "" || approved.clone() != current.clone() {
     return "conditions_changed";
   }
-  if environment.clone() != "mock" || service.clone() == "" || service.clone() != granted_service.clone() || action.clone() != "restart" || units != 1 || limit != 1 {
+  if (environment.clone() != "mock" && environment.clone() != "isolated") || service.clone() == "" || service.clone() != granted_service.clone() || action.clone() != "restart" || units != 1 || limit != 1 {
     return "permission_denied";
   }
   return "authorized";
 }
 
 pub fn recovery(now: Int, expiry: Int, completed: Int, receipt: &String, first: Int, last: Int, count: Int, window: Int, healthy: Bool) -> String
+  intent "模擬実行の事後観測を照合する"
+  requires none
+  ensures none
+  effects none
+{
+  return recovery_with_window(now, expiry, completed, &receipt, first, last, count, window, healthy, false);
+}
+
+pub fn recovery_with_window(now: Int, expiry: Int, completed: Int, receipt: &String, first: Int, last: Int, count: Int, window: Int, healthy: Bool, isolated: Bool) -> String
   intent "依頼の状態と独立した安定観測窓から復旧または手動移管を判定する"
   requires none
   ensures none
@@ -44,11 +53,27 @@ pub fn recovery(now: Int, expiry: Int, completed: Int, receipt: &String, first: 
   if count > 0 && (!healthy || last > now) {
     return "verification_failed";
   }
-  if now >= completed && now - completed < window {
+  if (now >= completed && now - completed < window) || (isolated && healthy && count < window) {
     return "verifying";
   }
-  if !healthy || window <= 0 || count < window || completed >= first || first > last || last > now || now - last > 1 || last - first != count - 1 {
+  let freshness = match isolated {
+    true => 10,
+    false => 1,
+  };
+  if isolated && healthy && now - last > freshness {
+    return "verifying";
+  }
+  if !healthy || window <= 0 || count < window || completed >= first || first > last || last > now || now - last > freshness || last - first != count - 1 {
     return "verification_failed";
   }
   return "recovered";
+}
+
+pub fn isolated_fault(now: Int, heartbeat_at: Int, metric_at: Int, heartbeat_dead: Bool, metric_raised: Bool) -> Bool
+  intent "対象の死活と新鮮な障害指標を照合する"
+  requires none
+  ensures none
+  effects none
+{
+  return heartbeat_dead && metric_raised && heartbeat_at <= now - 30 && metric_at <= now && metric_at >= now - 5;
 }

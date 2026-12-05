@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from vigil_ops import Journal, MockDestination, run
+from vigil_ops import Journal, MockDestination, run, runbook_digest
 
 
 class ExecutionTests(unittest.TestCase):
@@ -35,8 +35,7 @@ class ExecutionTests(unittest.TestCase):
                  "refuting_obs_ids": [], "missing_keys": []},
             ],
             "runbooks": [
-                {"runbook_id": "restart", "version": "1", "digest": "fixture-v1",
-                 "expected_digest": "fixture-v1", "cause_class": "fault",
+                {"runbook_id": "restart", "version": "1", "cause_class": "fault",
                  "target_selector": "api", "required_obs_keys": ["down"],
                  "excluded_obs_keys": [], "action": "restart", "ttl_sec": 10},
             ],
@@ -44,6 +43,8 @@ class ExecutionTests(unittest.TestCase):
                       "window_sec": 2, "verification_ttl_sec": 10},
             "grant": {"service": "api", "max_units": 1},
         }
+        runbook = self.source["runbooks"][0]
+        runbook["digest"] = runbook["expected_digest"] = runbook_digest(runbook)
         self.write(self.args.input, self.source)
         self.destination("completed")
         self.args.confirm = self.call("inspect")["confirmation"]

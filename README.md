@@ -43,3 +43,54 @@ python3 vigil_ops.py --sigil /tmp/vigil-cli execute --input proposal.json \
 ```sh
 VIGIL_SIGIL=/tmp/vigil-cli python3 -m unittest discover -s tests -v
 ```
+
+## 第3段の隔離接続
+
+Mamoru は単一の登録済み部品について、Argus の heartbeat が `dead` で、新鮮な障害 gauge が正値のとき、リポジトリ内の `mamoru-restart.json` に基づいて提案します。設定例は次のとおりです。
+
+```json
+{
+  "target": "echo",
+  "orchestra_port": 7480,
+  "argus_port": 7490,
+  "fault_metric": "service_fault",
+  "impact_metric": "service_impact",
+  "window_sec": 2,
+  "verification_ttl_sec": 25,
+  "beacon": "/path/to/beacon"
+}
+```
+
+両 API には IPv4 ループバックで接続します。Orchestra の専用 operator のトークン（`Bearer ` を除く）を `MAMORU_ORCHESTRA_BEARER`、通知用の別の秘密を `MAMORU_RECEIVER_BEARER` に設定します。受信サーバーの `POST /events` には通知用 Bearer と空の本文を渡します。通知は Argus の再照会を促し、対象、操作、根拠は受信本文から取得しません。Beacon を使うときは絶対パスと既存の `BEACON_*` 状態設定を用意します。`status` の件数だけを補助情報として記録します。
+
+```sh
+umask 077
+work_dir=$(mktemp -d)
+python3 vigil_ops.py --sigil /tmp/vigil-cli serve \
+  --port 7500 --database "$work_dir/mamoru.sqlite" --real-config isolated.json &
+# 通知が届いたら status の計画 ID と inspect の確認値を使う
+python3 vigil_ops.py --sigil /tmp/vigil-cli status --database "$work_dir/mamoru.sqlite"
+python3 vigil_ops.py --sigil /tmp/vigil-cli inspect \
+  --database "$work_dir/mamoru.sqlite" --real-config isolated.json --plan-id "$plan_id"
+python3 vigil_ops.py --sigil /tmp/vigil-cli approve \
+  --database "$work_dir/mamoru.sqlite" --real-config isolated.json --plan-id "$plan_id" \
+  --operator operator-1 --confirm "$confirmation"
+python3 vigil_ops.py --sigil /tmp/vigil-cli execute \
+  --database "$work_dir/mamoru.sqlite" --real-config isolated.json --plan-id "$plan_id" \
+  --stop-file "$work_dir/mamoru.stop"
+```
+
+同じ隔離環境では、運用者が保護した設定・監査 DB・停止ファイルを共有し、`mamoru-restart` は Mamoru 専用にします。Orchestra は Run API でワークフローの版を指定できないため、隔離運用中は別のクライアントによる定義変更を避けます。`execute` は承認と現在の障害を照合し、意図を永続化してから一度だけ Run を送信します。`awaiting_run` または `verifying` の間は同じ `execute` を短い間隔で呼び、同じ Run と観測を照合します。Run の観測が期限内に確定しなければ監査に手動移管を記録し、同じ対象の新規依頼を保留します。手動移管後も同じ計画 ID で読み取り照合を続けられます。
+
+Run の成功と部品の `running` を確認したあとに採れた、新しい heartbeat と障害・影響 gauge を検証に使います。復旧には、Argus に保存された連続する秒ごとの健全なサンプルが必要です。最後の秒は判定から 10 秒以内とします。`status` は証拠参照、承認、Run、観測、結果と、復旧後も原因調査が必要な場合の Issue 案を返します。Orchestra の `restarts` は自動再起動のカウンターです。前後の値を監査に残し、手動 Run の完了は Run の終端状態と部品状態で確認します。隔離試験における再起動先は Orchestra の container 状態モデルです。
+
+### 隔離試験
+
+Orchestra の checkout で `scripts/check.sh --build-server` を使い `orchestra-server` をビルドします。同スクリプトの固定依存と構成で `stage4_argus_test_server.sigil` の `main` を `argus-test-server` としてビルドします。Beacon の checkout では `scripts/build-beacon.sh` で `beacon` をビルドします。各バイナリと Orchestra の checkout を次のように渡します。
+
+```sh
+ORCHESTRA_SOURCE=/path/to/sigil-orchestra python3 tests/stage3_isolated.py \
+  /tmp/vigil-cli /tmp/orchestra-server /tmp/argus-test-server /tmp/beacon
+```
+
+一時 DB、空きループバックポート、試験用 Bearer を使います。対象の観測を隔離するため、Orchestra のポータル照会を実 Argus に転送し、Orchestra 自身が送るテレメトリは試験用リレーで受け取ります。heartbeat フィクスチャを 30 秒停止したあと、承認、Run と再照合、heartbeat の復帰と安定観測窓、Beacon の要約、Issue 案まで確認します。
