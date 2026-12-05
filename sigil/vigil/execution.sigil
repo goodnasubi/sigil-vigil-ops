@@ -77,3 +77,73 @@ pub fn isolated_fault(now: Int, heartbeat_at: Int, metric_at: Int, heartbeat_dea
 {
   return heartbeat_dead && metric_raised && heartbeat_at <= now - 30 && metric_at <= now && metric_at >= now - 5;
 }
+
+pub fn review_auto_permit(owner_present: Bool, reversible: Bool, action: &String, environment: &String, service: &String, runbook_id: &String, runbook_version: &String, runbook_digest: &String, approved_recoveries: Int, has_failure_test: Bool, has_interruption_test: Bool, has_compensation_test: Bool, max_units: Int, budget: Int, now: Int, expiry: Int) -> String
+  intent "運用実績と失敗・中断・補償の試験記録から限定的な自動実行許可の発行可否を審査する"
+  requires none
+  ensures none
+  effects none
+{
+  if !owner_present {
+    return "owner_required";
+  }
+  if !reversible || action.clone() != "restart" {
+    return "operation_not_allowed";
+  }
+  if (environment.clone() != "mock" && environment.clone() != "isolated") || service.clone() == "" || runbook_id.clone() == "" || runbook_version.clone() == "" || runbook_digest.clone() == "" {
+    return "invalid_scope";
+  }
+  if max_units != 1 || budget <= 0 {
+    return "invalid_limits";
+  }
+  if expiry <= now {
+    return "invalid_expiry";
+  }
+  if approved_recoveries <= 0 {
+    return "insufficient_track_record";
+  }
+  if !has_failure_test || !has_interruption_test || !has_compensation_test {
+    return "missing_test_records";
+  }
+  return "eligible";
+}
+
+pub fn authorize_auto(now: Int, plan_expiry: Int, permit_expiry: Int, stopped: Bool, permit_active: Bool, revoked: Bool, unexpected_fallback: Bool, permit_env: &String, plan_env: &String, permit_service: &String, plan_service: &String, granted_service: &String, permit_action: &String, plan_action: &String, permit_runbook_id: &String, plan_runbook_id: &String, permit_version: &String, plan_version: &String, permit_digest: &String, plan_digest: &String, units: Int, permit_max_units: Int, grant_max_units: Int, used_budget: Int, max_budget: Int) -> String
+  intent "失効可能な自動実行許可の対象範囲・版・上限・予算・期限・停止スイッチを照合する"
+  requires none
+  ensures none
+  effects none
+{
+  if stopped {
+    return "stop_switch";
+  }
+  if !permit_active {
+    return "permit_required";
+  }
+  if unexpected_fallback {
+    return "approval_required_after_unexpected";
+  }
+  if revoked {
+    return "permit_revoked";
+  }
+  if now >= plan_expiry {
+    return "expired";
+  }
+  if now >= permit_expiry {
+    return "permit_expired";
+  }
+  if permit_runbook_id.clone() != plan_runbook_id.clone() || permit_version.clone() != plan_version.clone() || permit_digest.clone() != plan_digest.clone() {
+    return "version_changed";
+  }
+  if permit_env.clone() != plan_env.clone() || permit_service.clone() != plan_service.clone() || permit_action.clone() != plan_action.clone() {
+    return "scope_changed";
+  }
+  if (plan_env.clone() != "mock" && plan_env.clone() != "isolated") || plan_service.clone() == "" || plan_service.clone() != granted_service.clone() || plan_action.clone() != "restart" || units != 1 || permit_max_units != 1 || grant_max_units != 1 {
+    return "permission_denied";
+  }
+  if max_budget <= 0 || used_budget >= max_budget {
+    return "budget_exceeded";
+  }
+  return "authorized";
+}
+

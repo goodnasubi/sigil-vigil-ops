@@ -1,0 +1,88 @@
+// 第 4 段（限定的な自動実行の純粋核。ADR 0079 決定 3・8・9）の試験。
+// `run` は 0 か、最初に落ちた番号を返す。
+
+module vigiltest.autotest
+  targets server
+  trust none
+
+use vigil.execution.authorize_auto;
+use vigil.execution.review_auto_permit;
+
+fn test_review_auto_permit() -> Int
+  intent "運用実績・試験記録・運用責任者・可逆性の審査を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let ok = review_auto_permit(true, true, &"restart", &"mock", &"api", &"restart", &"1", &"sha256:aaa", 1, true, true, true, 1, 2, 1000, 1060);
+  if ok != "eligible" {
+    return 40001;
+  }
+  let no_owner = review_auto_permit(false, true, &"restart", &"mock", &"api", &"restart", &"1", &"sha256:aaa", 5, true, true, true, 1, 2, 1000, 1060);
+  if no_owner != "owner_required" {
+    return 40002;
+  }
+  let no_rev = review_auto_permit(true, false, &"restart", &"mock", &"api", &"restart", &"1", &"sha256:aaa", 1, true, true, true, 1, 2, 1000, 1060);
+  if no_rev != "operation_not_allowed" {
+    return 40003;
+  }
+  let no_track = review_auto_permit(true, true, &"restart", &"mock", &"api", &"restart", &"1", &"sha256:aaa", 0, true, true, true, 1, 2, 1000, 1060);
+  if no_track != "insufficient_track_record" {
+    return 40004;
+  }
+  let no_tests = review_auto_permit(true, true, &"restart", &"mock", &"api", &"restart", &"1", &"sha256:aaa", 1, true, true, false, 1, 2, 1000, 1060);
+  if no_tests != "missing_test_records" {
+    return 40005;
+  }
+  return 0;
+}
+
+fn test_authorize_auto() -> Int
+  intent "許可照合の正常・失効・版変更・予算超過・停止スイッチ・想定外結果の戻しを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let ok = authorize_auto(1000, 1020, 1060, false, true, false, false, &"mock", &"mock", &"api", &"api", &"api", &"restart", &"restart", &"restart", &"restart", &"1", &"1", &"sha256:aaa", &"sha256:aaa", 1, 1, 1, 0, 2);
+  if ok != "authorized" {
+    return 40101;
+  }
+  let stopped = authorize_auto(1000, 1020, 1060, true, true, false, false, &"mock", &"mock", &"api", &"api", &"api", &"restart", &"restart", &"restart", &"restart", &"1", &"1", &"sha256:aaa", &"sha256:aaa", 1, 1, 1, 0, 2);
+  if stopped != "stop_switch" {
+    return 40102;
+  }
+  let revoked = authorize_auto(1000, 1020, 1060, false, true, true, false, &"mock", &"mock", &"api", &"api", &"api", &"restart", &"restart", &"restart", &"restart", &"1", &"1", &"sha256:aaa", &"sha256:aaa", 1, 1, 1, 0, 2);
+  if revoked != "permit_revoked" {
+    return 40103;
+  }
+  let fallback = authorize_auto(1000, 1020, 1060, false, true, true, true, &"mock", &"mock", &"api", &"api", &"api", &"restart", &"restart", &"restart", &"restart", &"1", &"1", &"sha256:aaa", &"sha256:aaa", 1, 1, 1, 0, 2);
+  if fallback != "approval_required_after_unexpected" {
+    return 40104;
+  }
+  let ver = authorize_auto(1000, 1020, 1060, false, true, false, false, &"mock", &"mock", &"api", &"api", &"api", &"restart", &"restart", &"restart", &"restart", &"1", &"2", &"sha256:aaa", &"sha256:bbb", 1, 1, 1, 0, 2);
+  if ver != "version_changed" {
+    return 40105;
+  }
+  let budget = authorize_auto(1000, 1020, 1060, false, true, false, false, &"mock", &"mock", &"api", &"api", &"api", &"restart", &"restart", &"restart", &"restart", &"1", &"1", &"sha256:aaa", &"sha256:aaa", 1, 1, 1, 2, 2);
+  if budget != "budget_exceeded" {
+    return 40106;
+  }
+  let expired = authorize_auto(1060, 1080, 1060, false, true, false, false, &"mock", &"mock", &"api", &"api", &"api", &"restart", &"restart", &"restart", &"restart", &"1", &"1", &"sha256:aaa", &"sha256:aaa", 1, 1, 1, 0, 2);
+  if expired != "permit_expired" {
+    return 40107;
+  }
+  return 0;
+}
+
+pub fn run() -> Int
+  intent "第 4 段純粋核の試験をすべて実行し、0 または最初の失敗番号を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let r1 = test_review_auto_permit();
+  if r1 != 0 {
+    return r1;
+  }
+  return test_authorize_auto();
+}
