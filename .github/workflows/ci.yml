@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# PR の古い実行は新しい push で打ち切る。main への push は止めない。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      # Sigil の固定版は SIGIL_COMMIT に置く（README の記載と同じ）。
+      - name: Sigil の固定版を読む
+        id: pin
+        run: echo "ref=$(tr -d '[:space:]' < SIGIL_COMMIT)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: goodnasubi/sigil
+          ref: ${{ steps.pin.outputs.ref }}
+          path: sigil-src
+
+      - name: Rust stable
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          echo "rustc=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      # ネイティブ出力（cc）の前提
+      - name: C コンパイラ
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev
+
+      - uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sigil-src/target
+          key: sigil-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.pin.outputs.ref }}
+
+      - name: Sigil のビルド
+        run: cargo build --release --locked --bin sigil --manifest-path sigil-src/Cargo.toml
+
+      - name: 提案 CLI のビルド
+        run: sigil-src/target/release/sigil build --root sigil --raw-argv sigil/vigil/cli.sigil main -o "$RUNNER_TEMP/vigil-cli"
+
+      # tests/stage3_isolated.py は Orchestra・Argus・Beacon のバイナリが要るので、ここでは回さない。
+      - name: 単体の試験
+        run: python3 -m unittest discover -s tests -v
+        env:
+          VIGIL_SIGIL: ${{ runner.temp }}/vigil-cli
