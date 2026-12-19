@@ -1,0 +1,28 @@
+# sigil-vigil-ops (Mamoru)
+
+> Autonomous operations for Sigil services: when an incident happens, AI agents identify the cause, run recovery runbooks, verify the result, and record everything. Detection/collection is sigil-argus-observe's job; this component decides how to fix.
+
+This repository is part of the Sigil family. Sigil is a programming language designed for AI to write and maintain code while humans review only the specification; see https://github.com/goodnasubi/sigil and its llms.txt (https://github.com/goodnasubi/sigil/blob/main/llms.txt). Most documents here are in Japanese; this file is an English, machine-readable entrance. When this file and the Japanese documents disagree, the Japanese documents on the `main` branch are authoritative.
+
+## Status and constraints
+
+Autonomy widens in stages: proposal-only first, then human-approved execution, then automatic execution only for proven runbooks. Unexpected states fall back to the safe side.
+
+## Try it
+
+```bash
+git clone https://github.com/goodnasubi/sigil-vigil-ops
+cd sigil-vigil-ops
+```
+
+Build, test and usage commands are documented in the Japanese README of this repository; follow them exactly rather than guessing. Components written in Sigil need the Sigil toolchain from https://github.com/goodnasubi/sigil (build from source with Cargo).
+
+## Read next
+
+- README.md (Japanese)
+- runbooks/
+- sigil/
+
+## 日本語の要約
+
+このリポジトリの文書は主に日本語です。詳細は README.md（日本語）を参照してください。このファイルは、AIエージェントと海外の開発者向けの英語の入口です。食い違いがある場合は日本語文書が正です。

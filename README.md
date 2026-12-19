@@ -1,5 +1,12 @@
 # sigil-vigil-ops
 
+> **English summary** — Autonomous operations for Sigil services: when an incident happens, AI agents identify the cause, run recovery runbooks, verify the result, and record everything. Detection/collection is sigil-argus-observe's job; this component decides how to fix.
+>
+> Autonomy widens in stages: proposal-only first, then human-approved execution, then automatic execution only for proven runbooks. Unexpected states fall back to the safe side.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
+
 障害が起きたときに、AI エージェントが原因を特定し、復旧手順（ランブック）を実行して、状況の復旧までを自律的に行う運用部品。vigil＝徹夜の見張り。「夜通し起きていて、障害があれば直す」姿を名前の由来とする。
 
 ## 役割
